@@ -26,7 +26,6 @@ class _PlayerScreenState extends State<PlayerScreen>
     with SingleTickerProviderStateMixin {
   late TabController _tabController;
   late DownloadService _downloadService;
-  double _dragValue = -1.0;
   String? _activeSongId;
   double _playbackSpeed = 1.0;
   bool _isResolvingArtist = false;
@@ -320,6 +319,14 @@ class _PlayerScreenState extends State<PlayerScreen>
     });
   }
 
+  bool _sameQueueIds(List<Song> a, List<Song> b) {
+    if (a.length != b.length) return false;
+    for (int i = 0; i < a.length; i++) {
+      if (a[i].id != b[i].id) return false;
+    }
+    return true;
+  }
+
   void _showQueueBottomSheet(BuildContext context, ThemeData sheetTheme) {
     showModalBottomSheet<void>(
       context: context,
@@ -332,21 +339,206 @@ class _PlayerScreenState extends State<PlayerScreen>
       ),
       builder: (sheetCtx) {
         final colorScheme = sheetTheme.colorScheme;
-        final livePlayback = sheetCtx.watch<PlaybackProvider>();
-
         return Theme(
           data: sheetTheme,
-          child: DraggableScrollableSheet(
-            initialChildSize: 0.65,
-            minChildSize: 0.4,
-            maxChildSize: 0.92,
-            expand: false,
-            builder: (_, scrollController) => _buildQueueView(
-              sheetCtx,
-              livePlayback,
-              sheetTheme,
-              colorScheme,
-              controller: scrollController,
+          child: Selector<PlaybackProvider,
+              ({Song? currentSong, int currentIndex, List<Song> queue})>(
+            selector: (_, p) => (
+              currentSong: p.currentSong,
+              currentIndex: p.currentIndex,
+              queue: p.queue,
+            ),
+            shouldRebuild: (prev, next) =>
+                prev.currentSong?.id != next.currentSong?.id ||
+                prev.currentIndex != next.currentIndex ||
+                !_sameQueueIds(prev.queue, next.queue),
+            builder: (selCtx, state, _) {
+              final playback = selCtx.read<PlaybackProvider>();
+              return DraggableScrollableSheet(
+                initialChildSize: 0.65,
+                minChildSize: 0.4,
+                maxChildSize: 0.92,
+                expand: false,
+                builder: (_, scrollController) => _buildQueueView(
+                  selCtx,
+                  playback,
+                  state.currentSong,
+                  state.queue,
+                  state.currentIndex,
+                  sheetTheme,
+                  colorScheme,
+                  controller: scrollController,
+                ),
+              );
+            },
+          ),
+        );
+      },
+    );
+  }
+
+  static bool _songMetadataChanged(Song? a, Song? b) {
+    if (identical(a, b)) return false;
+    if (a == null || b == null) return true;
+    return a.id != b.id ||
+        a.title != b.title ||
+        a.artist != b.artist ||
+        a.artistId != b.artistId ||
+        a.thumbnailUrl != b.thumbnailUrl ||
+        a.duration != b.duration ||
+        a.localUri != b.localUri;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final themeProvider = _maybeWatchThemeProvider(context);
+    final baseTheme = Theme.of(context);
+    final baseScheme = baseTheme.colorScheme;
+    final playback = context.read<PlaybackProvider>();
+
+    return Selector<PlaybackProvider, Song?>(
+      selector: (_, p) => p.currentSong,
+      shouldRebuild: _songMetadataChanged,
+      builder: (context, song, _) {
+        if (song != null && song.id != _activeSongId) {
+          _activeSongId = song.id;
+          _isResolvingArtist = false;
+        }
+
+        if (song == null) {
+          return Scaffold(
+            appBar: AppBar(),
+            body: const Center(child: Text('No song playing')),
+          );
+        }
+
+        _syncAdaptiveTint(
+          song: song,
+          themeProvider: themeProvider,
+          baseScheme: baseScheme,
+        );
+
+        final hasAdaptiveTint = (themeProvider?.adaptivePlayerTint ?? false) &&
+            _adaptiveScheme != null;
+        final ColorScheme colorScheme =
+            hasAdaptiveTint ? _adaptiveScheme! : baseScheme;
+        final surfaceStyle =
+            themeProvider?.surfaceStyle ?? ThemeSurfaceStyle.oledBlack;
+        final ThemeData theme = hasAdaptiveTint
+            ? ThemeProvider.buildThemeData(
+                colorScheme,
+                surfaceStyle: surfaceStyle,
+              )
+            : baseTheme;
+        final useAmbientWash = hasAdaptiveTint &&
+            surfaceStyle != ThemeSurfaceStyle.highContrast;
+
+        return Theme(
+          data: theme,
+          child: Builder(
+            builder: (playerCtx) => Scaffold(
+              appBar: AppBar(
+                leadingWidth: 52,
+                titleSpacing: 0,
+                centerTitle: true,
+                leading: IconButton(
+                  tooltip: 'Minimize player',
+                  constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                  icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 32),
+                  onPressed: () => Navigator.of(playerCtx).pop(),
+                ),
+                title: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 240),
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: TabBar(
+                      controller: _tabController,
+                      isScrollable: false,
+                      indicatorSize: TabBarIndicatorSize.tab,
+                      dividerColor: Colors.transparent,
+                      labelPadding: const EdgeInsets.symmetric(horizontal: 4),
+                      indicator: UnderlineTabIndicator(
+                        borderSide: BorderSide(
+                          color: colorScheme.primary,
+                          width: 2.5,
+                        ),
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                      labelColor: colorScheme.onSurface,
+                      unselectedLabelColor: colorScheme.onSurfaceVariant,
+                      labelStyle: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                      unselectedLabelStyle: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w500,
+                      ),
+                      tabs: const [
+                        Tab(
+                          child: SizedBox(
+                            width: double.infinity,
+                            child: Center(
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text('Now Playing', maxLines: 1),
+                              ),
+                            ),
+                          ),
+                        ),
+                        Tab(
+                          child: SizedBox(
+                            width: double.infinity,
+                            child: Center(
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text('Lyrics', maxLines: 1),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                actions: const [
+                  SizedBox(width: 52),
+                ],
+              ),
+              body: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: useAmbientWash
+                      ? LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          stops: const [0.0, 0.72],
+                          colors: [
+                            Color.lerp(
+                              colorScheme.surface,
+                              colorScheme.surfaceContainerHigh,
+                              0.55,
+                            )!,
+                            colorScheme.surface,
+                          ],
+                        )
+                      : null,
+                ),
+                child: SafeArea(
+                  top: false,
+                  bottom: true,
+                  child: TabBarView(
+                    controller: _tabController,
+                    children: [
+                      _buildPlayerView(
+                        playerCtx,
+                        song,
+                        playback,
+                        theme,
+                        colorScheme,
+                      ),
+                      const LyricsView(),
+                    ],
+                  ),
+                ),
+              ),
             ),
           ),
         );
@@ -354,169 +546,13 @@ class _PlayerScreenState extends State<PlayerScreen>
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final playback = context.watch<PlaybackProvider>();
-    final song = playback.currentSong;
-    final themeProvider = _maybeWatchThemeProvider(context);
-    final baseTheme = Theme.of(context);
-    final baseScheme = baseTheme.colorScheme;
-    final library = context.watch<LibraryProvider>();
-
-    if (song != null && song.id != _activeSongId) {
-      _activeSongId = song.id;
-      _dragValue = -1.0;
-      _isResolvingArtist = false;
-    }
-
-    if (song == null) {
-      return Scaffold(
-        appBar: AppBar(),
-        body: const Center(child: Text('No song playing')),
-      );
-    }
-
-    _syncAdaptiveTint(
-      song: song,
-      themeProvider: themeProvider,
-      baseScheme: baseScheme,
-    );
-
-    final hasAdaptiveTint = (themeProvider?.adaptivePlayerTint ?? false) &&
-        _adaptiveScheme != null;
-    final ColorScheme colorScheme =
-        hasAdaptiveTint ? _adaptiveScheme! : baseScheme;
-    final surfaceStyle =
-        themeProvider?.surfaceStyle ?? ThemeSurfaceStyle.oledBlack;
-    final ThemeData theme = hasAdaptiveTint
-        ? ThemeProvider.buildThemeData(
-            colorScheme,
-            surfaceStyle: surfaceStyle,
-          )
-        : baseTheme;
-    final useAmbientWash = hasAdaptiveTint &&
-        surfaceStyle != ThemeSurfaceStyle.highContrast;
-
-    return Theme(
-      data: theme,
-      child: Builder(
-        builder: (playerCtx) => Scaffold(
-          appBar: AppBar(
-            leadingWidth: 52,
-            titleSpacing: 0,
-            centerTitle: true,
-            leading: IconButton(
-              tooltip: 'Minimize player',
-              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-              icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 32),
-              onPressed: () => Navigator.of(playerCtx).pop(),
-            ),
-            title: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 240),
-              child: SizedBox(
-                width: double.infinity,
-                child: TabBar(
-                  controller: _tabController,
-                  isScrollable: false,
-                  indicatorSize: TabBarIndicatorSize.tab,
-                  dividerColor: Colors.transparent,
-                  labelPadding: const EdgeInsets.symmetric(horizontal: 4),
-                  indicator: UnderlineTabIndicator(
-                    borderSide: BorderSide(
-                      color: colorScheme.primary,
-                      width: 2.5,
-                    ),
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                  labelColor: colorScheme.onSurface,
-                  unselectedLabelColor: colorScheme.onSurfaceVariant,
-                  labelStyle: theme.textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
-                  unselectedLabelStyle: theme.textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.w500,
-                  ),
-                  tabs: const [
-                    Tab(
-                      child: SizedBox(
-                        width: double.infinity,
-                        child: Center(
-                          child: FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: Text('Now Playing', maxLines: 1),
-                          ),
-                        ),
-                      ),
-                    ),
-                    Tab(
-                      child: SizedBox(
-                        width: double.infinity,
-                        child: Center(
-                          child: FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: Text('Lyrics', maxLines: 1),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            actions: const [
-              SizedBox(width: 52),
-            ],
-          ),
-          body: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: useAmbientWash
-                  ? LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      stops: const [0.0, 0.72],
-                      colors: [
-                        Color.lerp(
-                          colorScheme.surface,
-                          colorScheme.surfaceContainerHigh,
-                          0.55,
-                        )!,
-                        colorScheme.surface,
-                      ],
-                    )
-                  : null,
-            ),
-            child: SafeArea(
-              top: false,
-              bottom: true,
-              child: TabBarView(
-                controller: _tabController,
-                children: [
-                  _buildPlayerView(
-                    playerCtx,
-                    playback,
-                    library,
-                    theme,
-                    colorScheme,
-                  ),
-                  const LyricsView(),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _buildPlayerView(
     BuildContext context,
+    Song song,
     PlaybackProvider playback,
-    LibraryProvider library,
     ThemeData theme,
     ColorScheme colorScheme,
   ) {
-    final song = playback.currentSong!;
-    final isLiked = library.isLiked(song.id);
     final cleanedArtist = InnerTubeService.cleanArtistText(song.artist);
     final displayArtist =
         cleanedArtist.isNotEmpty ? cleanedArtist : 'Unknown Artist';
@@ -524,18 +560,6 @@ class _PlayerScreenState extends State<PlayerScreen>
     final activeSpeed = (PlaybackProvider.speedOf(playback) - 1.0).abs() > 0.01
         ? PlaybackProvider.speedOf(playback)
         : _playbackSpeed;
-
-    final accurateDuration = playback.duration > Duration.zero
-        ? playback.duration
-        : Duration(seconds: song.duration);
-    final totalDuration = accurateDuration.inMilliseconds.toDouble();
-    final currentPos = _dragValue >= 0.0
-        ? _dragValue
-        : (playback.isLoading
-            ? 0.0
-            : playback.position.inMilliseconds
-                .toDouble()
-                .clamp(0.0, totalDuration > 0 ? totalDuration : 1.0));
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -570,25 +594,20 @@ class _PlayerScreenState extends State<PlayerScreen>
                               song: song,
                               displayArtist: displayArtist,
                               artistNames: artistNames,
-                              isLiked: isLiked,
                               activeSpeed: activeSpeed,
                               playback: playback,
-                              library: library,
                               theme: theme,
                               colorScheme: colorScheme,
                             ),
                             const SizedBox(height: 6),
-                            _buildSeekBarSection(
-                              context: context,
-                              playback: playback,
+                            _PlayerSeekBarSection(
+                              song: song,
                               theme: theme,
                               colorScheme: colorScheme,
-                              currentPos: currentPos,
-                              totalDuration: totalDuration,
-                              accurateDuration: accurateDuration,
+                              formatDuration: _formatDuration,
                             ),
                             const SizedBox(height: 8),
-                            _buildTransportControls(playback, colorScheme),
+                            _PlayerTransportControls(colorScheme: colorScheme),
                           ],
                         ),
                       ),
@@ -618,29 +637,24 @@ class _PlayerScreenState extends State<PlayerScreen>
                 song: song,
                 displayArtist: displayArtist,
                 artistNames: artistNames,
-                isLiked: isLiked,
                 activeSpeed: activeSpeed,
                 playback: playback,
-                library: library,
                 theme: theme,
                 colorScheme: colorScheme,
               ),
 
               const SizedBox(height: 4),
 
-              _buildSeekBarSection(
-                context: context,
-                playback: playback,
+              _PlayerSeekBarSection(
+                song: song,
                 theme: theme,
                 colorScheme: colorScheme,
-                currentPos: currentPos,
-                totalDuration: totalDuration,
-                accurateDuration: accurateDuration,
+                formatDuration: _formatDuration,
               ),
 
               const SizedBox(height: 8),
 
-              _buildTransportControls(playback, colorScheme),
+              _PlayerTransportControls(colorScheme: colorScheme),
 
               const SizedBox(height: 16),
             ],
@@ -668,23 +682,34 @@ class _PlayerScreenState extends State<PlayerScreen>
         child: ClipRRect(
           borderRadius: BorderRadius.circular(24),
           child: song.hasRemoteThumbnail
-              ? CachedNetworkImage(
-                  imageUrl: ThumbnailUtils.upgradeUrl(
-                    song.thumbnailUrl,
-                    size: 1080,
-                  ),
-                  fit: BoxFit.cover,
-                  placeholder: (_, __) => Container(
-                    color: colorScheme.surfaceContainerHighest,
-                  ),
-                  errorWidget: (_, __, ___) => Container(
-                    color: colorScheme.surfaceContainerHighest,
-                    child: Icon(
-                      Icons.music_note_rounded,
-                      size: 80,
-                      color: colorScheme.onSurfaceVariant,
-                    ),
-                  ),
+              ? LayoutBuilder(
+                  builder: (ctx, constraints) {
+                    final side = constraints.biggest.shortestSide.isFinite &&
+                            constraints.biggest.shortestSide > 0
+                        ? constraints.biggest.shortestSide
+                        : MediaQuery.sizeOf(ctx).width * 0.85;
+                    final memCachePx = ThumbnailUtils.memCacheDimension(ctx, side);
+                    return CachedNetworkImage(
+                      imageUrl: ThumbnailUtils.upgradeUrl(
+                        song.thumbnailUrl,
+                        size: 1080,
+                      ),
+                      memCacheWidth: memCachePx,
+                      memCacheHeight: memCachePx,
+                      fit: BoxFit.cover,
+                      placeholder: (_, __) => Container(
+                        color: colorScheme.surfaceContainerHighest,
+                      ),
+                      errorWidget: (_, __, ___) => Container(
+                        color: colorScheme.surfaceContainerHighest,
+                        child: Icon(
+                          Icons.music_note_rounded,
+                          size: 80,
+                          color: colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    );
+                  },
                 )
               : Container(
                   color: colorScheme.surfaceContainerHighest,
@@ -706,10 +731,8 @@ class _PlayerScreenState extends State<PlayerScreen>
     required Song song,
     required String displayArtist,
     required List<String> artistNames,
-    required bool isLiked,
     required double activeSpeed,
     required PlaybackProvider playback,
-    required LibraryProvider library,
     required ThemeData theme,
     required ColorScheme colorScheme,
   }) {
@@ -789,7 +812,6 @@ class _PlayerScreenState extends State<PlayerScreen>
             const SizedBox(width: 8),
             _PlayerActionIconsRow(
               song: song,
-              isLiked: isLiked,
               playbackSpeed: activeSpeed,
               downloadService: _downloadService,
               colorScheme: colorScheme,
@@ -800,156 +822,8 @@ class _PlayerScreenState extends State<PlayerScreen>
               },
               onOpenQueue: () => _showQueueBottomSheet(context, theme),
               onDownloadPressed: () => _handleDownloadTap(context, song),
-              onToggleLike: () => library.toggleLike(song),
             ),
           ],
-        ),
-      ],
-    );
-  }
-
-  Widget _buildSeekBarSection({
-    required BuildContext context,
-    required PlaybackProvider playback,
-    required ThemeData theme,
-    required ColorScheme colorScheme,
-    required double currentPos,
-    required double totalDuration,
-    required Duration accurateDuration,
-  }) {
-    final timeStyle = theme.textTheme.bodySmall?.copyWith(
-      color: colorScheme.onSurfaceVariant,
-      fontFeatures: const [FontFeature.tabularFigures()],
-    );
-
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        SliderTheme(
-          data: SliderTheme.of(context).copyWith(
-            thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6.0),
-            overlayShape: const RoundSliderOverlayShape(overlayRadius: 14.0),
-            trackHeight: 4.0,
-          ),
-          child: Slider(
-            value: currentPos,
-            min: 0.0,
-            max: totalDuration > 0 ? totalDuration : 1.0,
-            onChanged: (val) {
-              setState(() {
-                _dragValue = val;
-              });
-            },
-            onChangeEnd: (val) {
-              playback.seek(Duration(milliseconds: val.toInt()));
-              setState(() {
-                _dragValue = -1.0;
-              });
-            },
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14.0),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                _formatDuration(
-                  _dragValue >= 0.0
-                      ? Duration(milliseconds: _dragValue.toInt())
-                      : (playback.isLoading ? Duration.zero : playback.position),
-                ),
-                style: timeStyle,
-              ),
-              Text(
-                _formatDuration(accurateDuration),
-                style: timeStyle,
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildTransportControls(
-    PlaybackProvider playback,
-    ColorScheme colorScheme,
-  ) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        IconButton(
-          tooltip: 'Shuffle',
-          constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-          icon: Icon(
-            Icons.shuffle_rounded,
-            color: playback.isShuffle
-                ? colorScheme.primary
-                : colorScheme.onSurfaceVariant,
-          ),
-          onPressed: playback.toggleShuffle,
-        ),
-        IconButton(
-          tooltip: 'Previous track',
-          constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-          icon: const Icon(Icons.skip_previous_rounded, size: 38),
-          onPressed: playback.playPrevious,
-        ),
-        Container(
-          decoration: BoxDecoration(
-            color: colorScheme.primary,
-            shape: BoxShape.circle,
-          ),
-          child: Stack(
-            alignment: Alignment.center,
-            children: [
-              if (playback.isLoading)
-                Positioned.fill(
-                  child: Padding(
-                    padding: const EdgeInsets.all(6.0),
-                    child: IgnorePointer(
-                      child: CircularProgressIndicator(
-                        strokeWidth: 3,
-                        valueColor: AlwaysStoppedAnimation<Color>(
-                          colorScheme.onPrimary.withAlpha(200),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              IconButton(
-                tooltip: playback.isPlaying ? 'Pause' : 'Play',
-                iconSize: 44,
-                icon: Icon(
-                  playback.isPlaying
-                      ? Icons.pause_rounded
-                      : Icons.play_arrow_rounded,
-                  color: colorScheme.onPrimary,
-                ),
-                onPressed: playback.togglePlayPause,
-              ),
-            ],
-          ),
-        ),
-        IconButton(
-          tooltip: 'Next track',
-          constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-          icon: const Icon(Icons.skip_next_rounded, size: 38),
-          onPressed: playback.playNext,
-        ),
-        IconButton(
-          tooltip: 'Repeat mode',
-          constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-          icon: Icon(
-            playback.loopMode == MelodyLoopMode.one
-                ? Icons.repeat_one_rounded
-                : Icons.repeat_rounded,
-            color: playback.loopMode != MelodyLoopMode.off
-                ? colorScheme.primary
-                : colorScheme.onSurfaceVariant,
-          ),
-          onPressed: playback.cycleLoopMode,
         ),
       ],
     );
@@ -958,13 +832,13 @@ class _PlayerScreenState extends State<PlayerScreen>
   Widget _buildQueueView(
     BuildContext context,
     PlaybackProvider playback,
+    Song? currentSong,
+    List<Song> queue,
+    int currentIdx,
     ThemeData theme,
     ColorScheme colorScheme, {
     ScrollController? controller,
   }) {
-    final currentSong = playback.currentSong;
-    final queue = playback.queue;
-    final currentIdx = playback.currentIndex;
 
     final upcoming = (currentIdx >= 0 && currentIdx + 1 < queue.length)
         ? queue.sublist(currentIdx + 1)
@@ -1112,13 +986,15 @@ class _PlayerScreenState extends State<PlayerScreen>
                 ),
                 onDismissed: (_) {
                   playback.removeFromQueue(actualQueueIndex);
-                  ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                    SnackBar(
-                      content: Text('Removed "${song.title}" from queue'),
-                      duration: const Duration(seconds: 2),
-                      behavior: SnackBarBehavior.floating,
-                    ),
-                  );
+                  if (context.mounted) {
+                    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                      SnackBar(
+                        content: Text('Removed "${song.title}" from queue'),
+                        duration: const Duration(seconds: 2),
+                        behavior: SnackBarBehavior.floating,
+                      ),
+                    );
+                  }
                 },
                 child: Row(
                   children: [
@@ -1156,27 +1032,240 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 }
 
+class _PlayerSeekBarSection extends StatefulWidget {
+  final Song song;
+  final ThemeData theme;
+  final ColorScheme colorScheme;
+  final String Function(Duration) formatDuration;
+
+  const _PlayerSeekBarSection({
+    required this.song,
+    required this.theme,
+    required this.colorScheme,
+    required this.formatDuration,
+  });
+
+  @override
+  State<_PlayerSeekBarSection> createState() => _PlayerSeekBarSectionState();
+}
+
+class _PlayerSeekBarSectionState extends State<_PlayerSeekBarSection> {
+  double _dragValue = -1.0;
+
+  @override
+  void didUpdateWidget(covariant _PlayerSeekBarSection oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.song.id != widget.song.id) {
+      _dragValue = -1.0;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final timeStyle = widget.theme.textTheme.bodySmall?.copyWith(
+      color: widget.colorScheme.onSurfaceVariant,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+
+    return Selector<PlaybackProvider, ({Duration duration, bool isLoading})>(
+      selector: (_, p) => (duration: p.duration, isLoading: p.isLoading),
+      builder: (context, state, _) {
+        final accurateDuration = state.duration > Duration.zero
+            ? state.duration
+            : Duration(seconds: widget.song.duration);
+        final totalDuration = accurateDuration.inMilliseconds.toDouble();
+        final maxDuration = totalDuration > 0 ? totalDuration : 1.0;
+
+        return PlaybackPositionBuilder(
+          builder: (ctx, position, bufferedPosition) {
+            final currentPos = _dragValue >= 0.0
+                ? _dragValue.clamp(0.0, maxDuration)
+                : (state.isLoading
+                    ? 0.0
+                    : position.inMilliseconds
+                        .toDouble()
+                        .clamp(0.0, maxDuration));
+            final double? bufferedTrack =
+                (!state.isLoading && totalDuration > 0 && bufferedPosition > Duration.zero)
+                    ? bufferedPosition.inMilliseconds
+                        .toDouble()
+                        .clamp(0.0, maxDuration)
+                    : null;
+
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SliderTheme(
+                  data: SliderTheme.of(ctx).copyWith(
+                    thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6.0),
+                    overlayShape: const RoundSliderOverlayShape(overlayRadius: 14.0),
+                    trackHeight: 4.0,
+                  ),
+                  child: Slider(
+                    value: currentPos,
+                    secondaryTrackValue: bufferedTrack,
+                    min: 0.0,
+                    max: maxDuration,
+                    onChanged: (val) {
+                      setState(() {
+                        _dragValue = val;
+                      });
+                    },
+                    onChangeEnd: (val) {
+                      ctx.read<PlaybackProvider>().seek(
+                            Duration(milliseconds: val.toInt()),
+                          );
+                      setState(() {
+                        _dragValue = -1.0;
+                      });
+                    },
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14.0),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        widget.formatDuration(
+                          _dragValue >= 0.0
+                              ? Duration(milliseconds: _dragValue.toInt())
+                              : (state.isLoading ? Duration.zero : position),
+                        ),
+                        style: timeStyle,
+                      ),
+                      Text(
+                        widget.formatDuration(accurateDuration),
+                        style: timeStyle,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
+class _PlayerTransportControls extends StatelessWidget {
+  final ColorScheme colorScheme;
+
+  const _PlayerTransportControls({required this.colorScheme});
+
+  @override
+  Widget build(BuildContext context) {
+    return Selector<PlaybackProvider,
+        ({bool isPlaying, bool isLoading, bool isShuffle, MelodyLoopMode loopMode})>(
+      selector: (_, p) => (
+        isPlaying: p.isPlaying,
+        isLoading: p.isLoading,
+        isShuffle: p.isShuffle,
+        loopMode: p.loopMode,
+      ),
+      builder: (context, state, _) {
+        final playback = context.read<PlaybackProvider>();
+        return Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            IconButton(
+              tooltip: 'Shuffle',
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              icon: Icon(
+                Icons.shuffle_rounded,
+                color: state.isShuffle
+                    ? colorScheme.primary
+                    : colorScheme.onSurfaceVariant,
+              ),
+              onPressed: playback.toggleShuffle,
+            ),
+            IconButton(
+              tooltip: 'Previous track',
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              icon: const Icon(Icons.skip_previous_rounded, size: 38),
+              onPressed: playback.playPrevious,
+            ),
+            Container(
+              decoration: BoxDecoration(
+                color: colorScheme.primary,
+                shape: BoxShape.circle,
+              ),
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  if (state.isLoading)
+                    Positioned.fill(
+                      child: Padding(
+                        padding: const EdgeInsets.all(6.0),
+                        child: IgnorePointer(
+                          child: CircularProgressIndicator(
+                            strokeWidth: 3,
+                            valueColor: AlwaysStoppedAnimation<Color>(
+                              colorScheme.onPrimary.withAlpha(200),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  IconButton(
+                    tooltip: state.isPlaying ? 'Pause' : 'Play',
+                    iconSize: 44,
+                    icon: Icon(
+                      state.isPlaying
+                          ? Icons.pause_rounded
+                          : Icons.play_arrow_rounded,
+                      color: colorScheme.onPrimary,
+                    ),
+                    onPressed: playback.togglePlayPause,
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              tooltip: 'Next track',
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              icon: const Icon(Icons.skip_next_rounded, size: 38),
+              onPressed: playback.playNext,
+            ),
+            IconButton(
+              tooltip: 'Repeat mode',
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              icon: Icon(
+                state.loopMode == MelodyLoopMode.one
+                    ? Icons.repeat_one_rounded
+                    : Icons.repeat_rounded,
+                color: state.loopMode != MelodyLoopMode.off
+                    ? colorScheme.primary
+                    : colorScheme.onSurfaceVariant,
+              ),
+              onPressed: playback.cycleLoopMode,
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
 class _PlayerActionIconsRow extends StatelessWidget {
   final Song song;
-  final bool isLiked;
   final double playbackSpeed;
   final DownloadService downloadService;
   final ColorScheme colorScheme;
   final ValueChanged<double> onSpeedSelected;
   final VoidCallback onOpenQueue;
   final VoidCallback onDownloadPressed;
-  final VoidCallback onToggleLike;
 
   const _PlayerActionIconsRow({
     required this.song,
-    required this.isLiked,
     required this.playbackSpeed,
     required this.downloadService,
     required this.colorScheme,
     required this.onSpeedSelected,
     required this.onOpenQueue,
     required this.onDownloadPressed,
-    required this.onToggleLike,
   });
 
   ButtonStyle _compactBorderlessStyle() {
@@ -1340,17 +1429,20 @@ class _PlayerActionIconsRow extends StatelessWidget {
           },
         ),
 
-        // 4. Like
-        IconButton(
-          key: const Key('player_like_button'),
-          tooltip: isLiked ? 'Remove from Favorites' : 'Add to Favorites',
-          style: buttonStyle,
-          icon: Icon(
-            isLiked ? Icons.favorite : Icons.favorite_border,
-            size: 22,
-            color: colorScheme.primary,
+        // 4. Like (scoped narrowly so toggling does not rebuild player screen)
+        Selector<LibraryProvider, bool>(
+          selector: (_, library) => library.isLiked(song.id),
+          builder: (ctx, isLiked, _) => IconButton(
+            key: const Key('player_like_button'),
+            tooltip: isLiked ? 'Remove from Favorites' : 'Add to Favorites',
+            style: buttonStyle,
+            icon: Icon(
+              isLiked ? Icons.favorite : Icons.favorite_border,
+              size: 22,
+              color: colorScheme.primary,
+            ),
+            onPressed: () => ctx.read<LibraryProvider>().toggleLike(song),
           ),
-          onPressed: onToggleLike,
         ),
       ],
     );

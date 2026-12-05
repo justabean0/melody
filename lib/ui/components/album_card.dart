@@ -29,6 +29,7 @@ class MediaCard extends StatelessWidget {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final radius = isCircle ? size / 2 : 14.0;
+    final memCachePx = ThumbnailUtils.memCacheDimension(context, size);
 
     return Padding(
       padding: const EdgeInsets.only(right: 12),
@@ -48,6 +49,8 @@ class MediaCard extends StatelessWidget {
                   imageUrl: ThumbnailUtils.upgradeUrl(imageUrl, size: 544),
                   width: size,
                   height: size,
+                  memCacheWidth: memCachePx,
+                  memCacheHeight: memCachePx,
                   fit: BoxFit.cover,
                   placeholder: (_, __) => Container(
                     width: size,

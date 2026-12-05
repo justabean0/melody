@@ -777,6 +777,12 @@ class _SearchScreenState extends State<SearchScreen> {
                         ? CachedNetworkImage(
                             imageUrl:
                                 ThumbnailUtils.upgradeUrl(imageUrl, size: 544),
+                            width: 56,
+                            height: 56,
+                            memCacheWidth:
+                                ThumbnailUtils.memCacheDimension(context, 56),
+                            memCacheHeight:
+                                ThumbnailUtils.memCacheDimension(context, 56),
                             fit: BoxFit.cover,
                             placeholder: (_, __) => Container(
                               color: colorScheme.surfaceContainerHigh,

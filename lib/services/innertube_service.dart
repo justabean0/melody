@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -15,10 +16,15 @@ class InnerTubeService {
   static const String _baseUrl = 'https://music.youtube.com/youtubei/v1';
   static final http.Client _client = http.Client();
   static final yt.YoutubeExplode _ytExplode = yt.YoutubeExplode();
-  static final Map<String, List<Song>> _quickPicksMemoryCache = {};
+  static const int maxQuickPicksCacheEntries = 24;
+  static final LinkedHashMap<String, List<Song>> _quickPicksMemoryCache =
+      LinkedHashMap<String, List<Song>>();
   static final Map<String, DateTime> _quickPicksCacheTimestamp = {};
   static final Map<String, int> _quickPicksTasteVersion = {};
   static const Duration _cacheTtl = Duration(minutes: 3);
+
+  @visibleForTesting
+  static int get quickPicksMemoryCacheLength => _quickPicksMemoryCache.length;
 
   static const String podcastShowsSearchParams =
       'EgWKAQJQAWoSEBEQBRAQEAMQBBAKEBUQCRAO';
@@ -2349,6 +2355,37 @@ class InnerTubeService {
     _quickPicksTasteVersion.clear();
   }
 
+  static void _pruneQuickPicksMemoryCache(DateTime now) {
+    final expiredKeys = _quickPicksMemoryCache.keys.where((k) {
+      final ts = _quickPicksCacheTimestamp[k];
+      return ts == null || now.difference(ts) >= _cacheTtl;
+    }).toList();
+    for (final k in expiredKeys) {
+      _quickPicksMemoryCache.remove(k);
+      _quickPicksCacheTimestamp.remove(k);
+      _quickPicksTasteVersion.remove(k);
+    }
+  }
+
+  static void _saveQuickPicksMemoryCache(
+    String cacheKey,
+    List<Song> songs, {
+    required DateTime cachedAt,
+    required int tasteVersion,
+  }) {
+    _pruneQuickPicksMemoryCache(DateTime.now());
+    _quickPicksMemoryCache.remove(cacheKey);
+    while (_quickPicksMemoryCache.length >= maxQuickPicksCacheEntries) {
+      final oldestKey = _quickPicksMemoryCache.keys.first;
+      _quickPicksMemoryCache.remove(oldestKey);
+      _quickPicksCacheTimestamp.remove(oldestKey);
+      _quickPicksTasteVersion.remove(oldestKey);
+    }
+    _quickPicksMemoryCache[cacheKey] = List<Song>.unmodifiable(songs);
+    _quickPicksCacheTimestamp[cacheKey] = cachedAt;
+    _quickPicksTasteVersion[cacheKey] = tasteVersion;
+  }
+
   /// Fetch Quick Picks / Home feed songs personalized by chosen music languages and listened genre algorithm.
   /// Strictly filters for single songs and leverages collaborative + content-based recommendations.
   static Future<List<Song>> getQuickPicks({
@@ -2363,13 +2400,15 @@ class InnerTubeService {
 
     final cacheKey = '$mood:${activeLanguages.join(",")}';
     final currentTasteVersion = DatabaseService.tasteVersion;
+    final now = DateTime.now();
+    _pruneQuickPicksMemoryCache(now);
 
     // 1. Fast cache hit: return immediately if available, within 3-minute TTL,
     // and not invalidated by newer user plays/likes.
     if (!forceRefresh) {
       final cachedAt = _quickPicksCacheTimestamp[cacheKey] ??
           DatabaseService.getCachedFeedTimestamp(cacheKey);
-      final isFresh = cachedAt != null && DateTime.now().difference(cachedAt) < _cacheTtl;
+      final isFresh = cachedAt != null && now.difference(cachedAt) < _cacheTtl;
       final memTasteOk = !_quickPicksTasteVersion.containsKey(cacheKey) ||
           _quickPicksTasteVersion[cacheKey] == currentTasteVersion;
 
@@ -2377,7 +2416,9 @@ class InnerTubeService {
           memTasteOk &&
           _quickPicksMemoryCache.containsKey(cacheKey) &&
           _quickPicksMemoryCache[cacheKey]!.isNotEmpty) {
-        final memHits = sanitizeSongs(_quickPicksMemoryCache[cacheKey]!);
+        final existingSongs = _quickPicksMemoryCache.remove(cacheKey)!;
+        _quickPicksMemoryCache[cacheKey] = existingSongs;
+        final memHits = sanitizeSongs(existingSongs);
         LogService.info(
           'getQuickPicks cache=MEMORY key="$cacheKey" activeLanguages=$activeLanguages mood=$mood songs=${memHits.length}',
           tag: 'Feed',
@@ -2388,9 +2429,12 @@ class InnerTubeService {
       final diskTasteOk = diskTaste == null || diskTaste == currentTasteVersion;
       final diskCached = sanitizeSongs(DatabaseService.getCachedFeed(cacheKey));
       if (diskCached.isNotEmpty && isFresh && diskTasteOk) {
-        _quickPicksMemoryCache[cacheKey] = diskCached;
-        _quickPicksCacheTimestamp[cacheKey] = cachedAt;
-        _quickPicksTasteVersion[cacheKey] = diskTaste ?? currentTasteVersion;
+        _saveQuickPicksMemoryCache(
+          cacheKey,
+          diskCached,
+          cachedAt: cachedAt,
+          tasteVersion: diskTaste ?? currentTasteVersion,
+        );
         LogService.info(
           'getQuickPicks cache=DISK key="$cacheKey" activeLanguages=$activeLanguages mood=$mood songs=${diskCached.length}',
           tag: 'Feed',
@@ -2412,9 +2456,12 @@ class InnerTubeService {
     ));
 
     if (songs.isNotEmpty) {
-      _quickPicksMemoryCache[cacheKey] = songs;
-      _quickPicksCacheTimestamp[cacheKey] = DateTime.now();
-      _quickPicksTasteVersion[cacheKey] = DatabaseService.tasteVersion;
+      _saveQuickPicksMemoryCache(
+        cacheKey,
+        songs,
+        cachedAt: DateTime.now(),
+        tasteVersion: DatabaseService.tasteVersion,
+      );
       await DatabaseService.saveCachedFeed(cacheKey, songs);
       return songs;
     }

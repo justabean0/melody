@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
@@ -15,10 +16,16 @@ import 'native_extractor_service.dart';
 class CachedStream {
   final String url;
   final DateTime expiresAt;
+  final bool hasExplicitExpire;
 
-  CachedStream(this.url, this.expiresAt);
+  CachedStream(
+    this.url,
+    this.expiresAt, {
+    this.hasExplicitExpire = false,
+  });
 
-  bool get isExpired => DateTime.now().isAfter(expiresAt);
+  bool isExpiredAt(DateTime now) => now.isAfter(expiresAt);
+  bool get isExpired => isExpiredAt(DateTime.now());
 }
 
 class DownloadStreamSelection {
@@ -44,8 +51,21 @@ class StreamResolverService {
   @visibleForTesting
   static http.Client? clientOverride;
 
+  static const int maxStreamCacheEntries = 100;
+  static const Duration minGoogleVideoRemainingLifetime = Duration(minutes: 20);
+  static const Duration slowInstanceThreshold = Duration(milliseconds: 2500);
+  static const Duration hardFailureCooldown = Duration(minutes: 5);
+  static const Duration slowResponseCooldown = Duration(minutes: 2);
+
+  @visibleForTesting
+  static Duration newPipeHedgeDelay = const Duration(milliseconds: 1000);
+
+  @visibleForTesting
+  static Duration fallbackHedgeDelay = const Duration(milliseconds: 1000);
+
   /// In-memory LRU Stream URL Cache with TTL (typically 4-6 hours)
-  static final Map<String, CachedStream> _streamCache = {};
+  static final LinkedHashMap<String, CachedStream> _streamCache =
+      LinkedHashMap<String, CachedStream>();
 
   /// In-flight stream resolutions to prevent simultaneous duplicate fetches
   static final Map<String, Future<String>> _inFlightResolutions = {};
@@ -58,8 +78,18 @@ class StreamResolverService {
   /// Active list of validated Invidious instances
   static List<String> _activeInstances = List.from(_seedInstances);
 
-  /// Per-instance cooldown tracking (demoted for 5m upon 403/429/5xx/timeout)
+  /// Per-instance cooldown tracking (5m hard failure, 2m slow response)
   static final Map<String, DateTime> _instanceCooldowns = {};
+
+  /// Per-instance observed response time (ms) for ranking fast healthy instances
+  static final Map<String, int> _instanceLatencyMs = {};
+
+  @visibleForTesting
+  static int get streamCacheLength => _streamCache.length;
+
+  @visibleForTesting
+  static int? instanceLatencyMsForTesting(String instance) =>
+      _instanceLatencyMs[instance];
 
   static const String _instanceCacheKey = 'melody_invidious_instances_cache';
   static const String _instanceCacheTimeKey = 'melody_invidious_instances_cache_time';
@@ -246,22 +276,45 @@ class StreamResolverService {
   static void resetInstancesForTesting({List<String>? instances}) {
     _activeInstances = instances != null ? List.from(instances) : List.from(_seedInstances);
     _instanceCooldowns.clear();
+    _instanceLatencyMs.clear();
     _activeUserResolutions = 0;
     _activeSpeculativeCount = 0;
   }
 
-  /// Returns healthy instances rotated by availability.
-  /// Demoted instances remain skipped during their 5-minute cooldown.
-  /// If all instances are in cooldown, returns instances sorted by oldest failure timestamp.
+  static void _pruneInstanceTracking(DateTime now) {
+    final activeSet = _activeInstances.toSet();
+    _instanceCooldowns.removeWhere(
+      (inst, expiry) => !activeSet.contains(inst) || !expiry.isAfter(now),
+    );
+    _instanceLatencyMs.removeWhere((inst, _) => !activeSet.contains(inst));
+  }
+
+  /// Returns healthy instances ranked by availability and observed latency.
+  /// Demoted instances (failures or slow responses > 2500ms) are skipped during cooldown.
+  /// If all instances are in cooldown, returns instances sorted by earliest cooldown expiry.
   static List<String> getHealthyInstances() {
     final now = DateTime.now();
+    _pruneInstanceTracking(now);
+
     final healthy = _activeInstances
         .where((inst) => !(_instanceCooldowns[inst]?.isAfter(now) ?? false))
         .toList();
-    if (healthy.isNotEmpty) return healthy;
+    if (healthy.isNotEmpty) {
+      final indexMap = {
+        for (int i = 0; i < healthy.length; i++) healthy[i]: i,
+      };
+      healthy.sort((a, b) {
+        final la = _instanceLatencyMs[a] ?? 800;
+        final lb = _instanceLatencyMs[b] ?? 800;
+        final cmp = la.compareTo(lb);
+        if (cmp != 0) return cmp;
+        return (indexMap[a] ?? 0).compareTo(indexMap[b] ?? 0);
+      });
+      return healthy;
+    }
 
-    // If all active instances are in cooldown, sort by oldest failure timestamp (earliest expiry)
-    // rather than resetting to a dead host.
+    // If all active instances are in cooldown, sort by earliest cooldown expiry
+    // (2m slow-response cooldown precedes 5m hard-failure cooldown; oldest failure first).
     final fallbackList = List<String>.from(_activeInstances);
     fallbackList.sort((a, b) {
       final aExpiry = _instanceCooldowns[a] ?? DateTime.fromMillisecondsSinceEpoch(0);
@@ -271,16 +324,47 @@ class StreamResolverService {
     return fallbackList;
   }
 
-  /// Demotes an instance for 5 minutes.
-  /// Does not log duplicate lines if already within cooldown.
+  /// Demotes an instance for 5 minutes after a hard failure.
+  /// Does not log duplicate lines if already within a >= 5m cooldown.
   static void markInstanceFailed(String instance) {
     final now = DateTime.now();
+    final targetExpiry = now.add(hardFailureCooldown);
     final currentExpiry = _instanceCooldowns[instance];
-    if (currentExpiry != null && currentExpiry.isAfter(now)) {
+    if (currentExpiry != null &&
+        currentExpiry.isAfter(now) &&
+        currentExpiry.difference(now) > slowResponseCooldown) {
       return;
     }
-    _instanceCooldowns[instance] = now.add(const Duration(minutes: 5));
+    _instanceCooldowns[instance] = targetExpiry;
     debugPrint('StreamResolverService: Demoted instance $instance for 5m due to failure');
+  }
+
+  /// Records a slow response (> 2500ms) as a soft failure so sluggish instances
+  /// are cooled down and ranked behind faster healthy instances.
+  static void markInstanceSlow(String instance, Duration elapsed) {
+    _instanceLatencyMs[instance] = elapsed.inMilliseconds;
+    if (elapsed <= slowInstanceThreshold) return;
+
+    final now = DateTime.now();
+    final targetExpiry = now.add(slowResponseCooldown);
+    final currentExpiry = _instanceCooldowns[instance];
+    if (currentExpiry != null && currentExpiry.isAfter(targetExpiry)) {
+      return;
+    }
+    _instanceCooldowns[instance] = targetExpiry;
+    debugPrint(
+      'StreamResolverService: Demoted slow instance $instance (${elapsed.inMilliseconds}ms > ${slowInstanceThreshold.inMilliseconds}ms) for ${slowResponseCooldown.inMinutes}m',
+    );
+  }
+
+  /// Records a fast, successful response for latency-based ranking.
+  static void recordInstanceSuccess(String instance, Duration elapsed) {
+    if (elapsed > slowInstanceThreshold) {
+      markInstanceSlow(instance, elapsed);
+      return;
+    }
+    _instanceLatencyMs[instance] = elapsed.inMilliseconds;
+    _instanceCooldowns.remove(instance);
   }
 
   /// Strict URL validation preventing SSRF, private IPs, credentials, or path injection.
@@ -471,6 +555,56 @@ class StreamResolverService {
     debugPrint('StreamResolverService: Active Invidious instance pool updated (${_activeInstances.length} instances)');
   }
 
+  /// Parses the `expire=` epoch timestamp on a `googlevideo.com` URL if present.
+  static DateTime? parseGoogleVideoExpire(String url) {
+    try {
+      final uri = Uri.tryParse(url);
+      if (uri == null || !uri.host.toLowerCase().contains('googlevideo.com')) {
+        return null;
+      }
+      final expireParam = uri.queryParameters['expire'];
+      if (expireParam == null) return null;
+      final sec = int.tryParse(expireParam);
+      if (sec == null || sec <= 0) return null;
+      return DateTime.fromMillisecondsSinceEpoch(sec * 1000);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Returns true when [url] is a `googlevideo.com` stream whose `expire=`
+  /// timestamp has less than [minRemaining] lifetime left (default 20 minutes).
+  static bool isGoogleVideoNearExpiry(
+    String url, {
+    DateTime? now,
+    Duration minRemaining = minGoogleVideoRemainingLifetime,
+  }) {
+    final expireAt = parseGoogleVideoExpire(url);
+    if (expireAt == null) return false;
+    final effectiveNow = now ?? DateTime.now();
+    return expireAt.difference(effectiveNow) < minRemaining;
+  }
+
+  static void _pruneExpiredStreamCache(DateTime now) {
+    _streamCache.removeWhere(
+      (_, entry) =>
+          entry.isExpiredAt(now) || isGoogleVideoNearExpiry(entry.url, now: now),
+    );
+  }
+
+  static CachedStream? _getValidCachedStream(
+    String cacheKey, {
+    DateTime? now,
+  }) {
+    final effectiveNow = now ?? DateTime.now();
+    _pruneExpiredStreamCache(effectiveNow);
+    final cached = _streamCache.remove(cacheKey);
+    if (cached == null) return null;
+    // Promote accessed entry to MRU tail
+    _streamCache[cacheKey] = cached;
+    return cached;
+  }
+
   /// Invalidates cached streams across all quality tiers for [videoId].
   static void invalidateCache(String videoId) {
     _streamCache.removeWhere((key, _) => key == videoId || key.endsWith('_$videoId'));
@@ -478,9 +612,21 @@ class StreamResolverService {
     debugPrint('StreamResolverService: Invalidated cache for $videoId');
   }
 
-  /// Helper to record stream URL in cache with expiration
+  @visibleForTesting
+  static void saveToCacheForTesting(String videoId, String quality, String url) {
+    _saveToCache(videoId, quality, url);
+  }
+
+  /// Helper to record stream URL in bounded LRU cache with expiration
   static void _saveToCache(String videoId, String quality, String url) {
-    DateTime expiresAt = DateTime.now().add(const Duration(minutes: 20));
+    final now = DateTime.now();
+    if (isGoogleVideoNearExpiry(url, now: now)) {
+      debugPrint('StreamResolverService: Skipping cache for near-expiry googlevideo URL ($videoId)');
+      return;
+    }
+
+    DateTime expiresAt = now.add(const Duration(minutes: 20));
+    bool hasExplicitExpire = false;
     try {
       final uri = Uri.parse(url);
       final expireParam = uri.queryParameters['expire'];
@@ -488,12 +634,22 @@ class StreamResolverService {
         final sec = int.tryParse(expireParam);
         if (sec != null && sec > 0) {
           expiresAt = DateTime.fromMillisecondsSinceEpoch(sec * 1000);
+          hasExplicitExpire = true;
         }
       }
     } catch (_) {}
 
+    _pruneExpiredStreamCache(now);
     final key = _cacheKey(videoId, quality);
-    _streamCache[key] = CachedStream(url, expiresAt);
+    _streamCache.remove(key);
+    while (_streamCache.length >= maxStreamCacheEntries) {
+      _streamCache.remove(_streamCache.keys.first);
+    }
+    _streamCache[key] = CachedStream(
+      url,
+      expiresAt,
+      hasExplicitExpire: hasExplicitExpire,
+    );
     debugPrint('StreamResolverService: Cached stream for $key (expires at $expiresAt)');
   }
 
@@ -689,6 +845,7 @@ class StreamResolverService {
     Duration timeout = const Duration(seconds: 4),
     bool optimistic = false,
     http.Client? client,
+    bool Function()? isCancelled,
   }) async {
     final res = await _extractAudioWithMetaFromInstance(
       instance,
@@ -697,6 +854,7 @@ class StreamResolverService {
       timeout: timeout,
       optimistic: optimistic,
       client: client,
+      isCancelled: isCancelled,
     );
     return res?.url;
   }
@@ -709,12 +867,18 @@ class StreamResolverService {
     bool optimistic = false,
     bool preferM4a = false,
     http.Client? client,
+    bool Function()? isCancelled,
   }) async {
+    final stopwatch = Stopwatch()..start();
     try {
+      if (isCancelled?.call() == true) return null;
       final httpClient = client ?? clientOverride ?? _httpClient;
       // Do not append ?local=true so Invidious returns direct googlevideo streams with expire=
       final url = Uri.parse('$instance/api/v1/videos/$videoId');
       final response = await httpClient.get(url).timeout(timeout);
+      final apiElapsed = stopwatch.elapsed;
+
+      if (isCancelled?.call() == true) return null;
 
       if (response.statusCode != 200) {
         LogService.warning(
@@ -723,6 +887,10 @@ class StreamResolverService {
         );
         markInstanceFailed(instance);
         return null;
+      }
+
+      if (apiElapsed > slowInstanceThreshold) {
+        markInstanceSlow(instance, apiElapsed);
       }
 
       final data = jsonDecode(response.body) as Map<String, dynamic>;
@@ -808,11 +976,18 @@ class StreamResolverService {
       ];
 
       for (final candidate in allCandidates) {
+        if (isCancelled?.call() == true) return null;
         final streamUrl = candidate['url'] as String;
         // Probe EVERY CompanionProxy candidate URL (including googlevideo.com links that may be IP-bound/SABR 503/403)
         // with the 2s Range: bytes=0-0 check before returning it.
         final isValid = await _probeAudioUrl(streamUrl, client: httpClient);
+        if (isCancelled?.call() == true) return null;
         if (isValid) {
+          final totalElapsed = stopwatch.elapsed;
+          final effectiveElapsed =
+              streamUrl.startsWith(instance) ? totalElapsed : apiElapsed;
+          recordInstanceSuccess(instance, effectiveElapsed);
+
           final itag = candidate['itag'] as int;
           final fmt = normalizeDownloadFormat(
             candidate['type'] as String?,
@@ -831,13 +1006,20 @@ class StreamResolverService {
       final formatStreams = data['formatStreams'] as List<dynamic>?;
       if (formatStreams != null && formatStreams.isNotEmpty) {
         for (final fs in formatStreams) {
+          if (isCancelled?.call() == true) return null;
           final streamUrl = fs['url'] as String?;
           if (streamUrl != null && streamUrl.isNotEmpty) {
             final resolvedUrl = streamUrl.startsWith('http')
                 ? streamUrl
                 : Uri.parse(instance).resolve(streamUrl).toString();
             final isValid = await _probeAudioUrl(resolvedUrl, client: httpClient);
+            if (isCancelled?.call() == true) return null;
             if (isValid) {
+              final totalElapsed = stopwatch.elapsed;
+              final effectiveElapsed =
+                  resolvedUrl.startsWith(instance) ? totalElapsed : apiElapsed;
+              recordInstanceSuccess(instance, effectiveElapsed);
+
               final fmt = normalizeDownloadFormat(fs['type'] as String?);
               return DownloadStreamSelection(
                 url: resolvedUrl,
@@ -849,8 +1031,11 @@ class StreamResolverService {
         }
       }
 
-      markInstanceFailed(instance);
+      if (isCancelled?.call() != true) {
+        markInstanceFailed(instance);
+      }
     } catch (e) {
+      if (isCancelled?.call() == true) return null;
       LogService.warning('Companion proxy error on $instance for $videoId: $e', tag: 'StreamResolver');
       markInstanceFailed(instance);
     }
@@ -863,12 +1048,14 @@ class StreamResolverService {
     String quality = 'High',
     bool optimistic = true,
     http.Client? client,
+    bool Function()? isCancelled,
   }) async {
     final res = await _resolveWithMetaViaYoutubeExplode(
       videoId,
       quality: quality,
       optimistic: optimistic,
       client: client,
+      isCancelled: isCancelled,
     );
     return res?.url;
   }
@@ -879,13 +1066,15 @@ class StreamResolverService {
     bool optimistic = true,
     bool preferM4a = false,
     http.Client? client,
+    bool Function()? isCancelled,
   }) async {
     // Only skip in hermetic mock tests where clientOverride is explicitly provided
-    if (clientOverride != null) return null;
+    if (clientOverride != null || isCancelled?.call() == true) return null;
     try {
       final manifest = await _ytExplode.videos.streamsClient
           .getManifest(yt.VideoId(videoId))
           .timeout(const Duration(milliseconds: 5500));
+      if (isCancelled?.call() == true) return null;
 
       final allAudio = manifest.audioOnly.toList();
       final tier = DatabaseService.normalizeAudioQuality(quality);
@@ -912,8 +1101,10 @@ class StreamResolverService {
             );
 
       for (final s in orderedCandidates) {
+        if (isCancelled?.call() == true) return null;
         final streamUrl = s.url.toString();
         if (optimistic || await _probeStream(streamUrl, client: client)) {
+          if (isCancelled?.call() == true) return null;
           final sizeKb = (s.size.totalBytes / 1024).round();
           LogService.recordBreadcrumb(
             'Resolved direct audio stream for $videoId via YoutubeExplode (itag: ${s.tag}, bitrate: ${s.bitrate.bitsPerSecond}, size: ${sizeKb}KB)',
@@ -934,7 +1125,9 @@ class StreamResolverService {
         }
       }
     } catch (e) {
-      LogService.warning('YoutubeExplode resolution error ($e) for $videoId', tag: 'StreamResolver');
+      if (isCancelled?.call() != true) {
+        LogService.warning('YoutubeExplode resolution error ($e) for $videoId', tag: 'StreamResolver');
+      }
     }
     return null;
   }
@@ -1003,25 +1196,31 @@ class StreamResolverService {
   }
 
   /// Hedged parallel race:
-  /// - If [skipCompanionProxy] is true: launch YoutubeExplode at t = 0.0s
-  /// - Otherwise: start CompanionProxy against healthy instance at t = 0.0s (timeout: 4s)
-  /// - t = 1.5s: If not resolved yet, launch YoutubeExplode in parallel
-  /// - If CompanionProxy fails fast (< 1.5s), launch YoutubeExplode immediately
-  /// - Total 7.5s hard race cap from t = 0s.
-  /// - Completer never aborts while YoutubeExplode is still active.
-  /// - Logs start/win/failure with itag/size.
+  /// - When [includeNativeExtractor] is true: starts NewPipeExtractor at t = 0.0s,
+  ///   hedging into fallback (InnerTube fast path + healthy Invidious instances)
+  ///   after [newPipeHedgeDelay] (1000ms) or immediately if NewPipe fails fast.
+  /// - Inside fallback: launches InnerTube + healthy Invidious instances in parallel,
+  ///   hedging into YoutubeExplode after [fallbackHedgeDelay] (1000ms) or immediately
+  ///   if [skipCompanionProxy] is true or fast paths fail.
+  /// - First valid winner completes the race; all timers and remaining racers are cancelled.
   static Future<String?> _hedgedParallelRace(
     String videoId, {
     String quality = 'High',
     bool optimistic = true,
     bool skipCompanionProxy = false,
+    bool includeNativeExtractor = true,
     http.Client? client,
   }) async {
     final completer = Completer<String?>();
-    Timer? hedgeTimer;
+    Timer? newPipeHedgeTimer;
+    Timer? ytHedgeTimer;
     Timer? raceTimeoutTimer;
-    int pendingRacers = 0;
+    bool nativeActive = includeNativeExtractor;
+    bool fallbacksLaunched = false;
     bool ytLaunched = false;
+    int fallbackActive = 0;
+
+    bool isCancelled() => completer.isCompleted;
 
     void win(String? url, String source) {
       if (url != null && !completer.isCompleted) {
@@ -1033,121 +1232,209 @@ class StreamResolverService {
         } catch (_) {}
         LogService.recordBreadcrumb('Hedged race WON by $source for $videoId$itagInfo', category: 'stream');
         debugPrint('⚡ Stream Race WON by $source for $videoId$itagInfo');
+        newPipeHedgeTimer?.cancel();
+        ytHedgeTimer?.cancel();
+        raceTimeoutTimer?.cancel();
         completer.complete(url);
+      }
+    }
+
+    void maybeCompleteNull() {
+      if (!completer.isCompleted &&
+          fallbacksLaunched &&
+          ytLaunched &&
+          !nativeActive &&
+          fallbackActive <= 0) {
+        LogService.warning('Hedged race ended with no streams for $videoId', tag: 'StreamResolver');
+        completer.complete(null);
       }
     }
 
     void launchYoutubeExplode() {
       if (ytLaunched || completer.isCompleted) return;
       ytLaunched = true;
-      pendingRacers++;
+      fallbackActive++;
       LogService.recordBreadcrumb('Hedged race: YoutubeExplode started for $videoId', category: 'stream');
-      _resolveViaYoutubeExplode(videoId, quality: quality, optimistic: optimistic, client: client).then((url) {
+      _resolveViaYoutubeExplode(
+        videoId,
+        quality: quality,
+        optimistic: optimistic,
+        client: client,
+        isCancelled: isCancelled,
+      ).then((url) {
+        fallbackActive--;
         if (url != null) {
           win(url, 'YoutubeExplode');
         } else {
-          pendingRacers--;
-          if (pendingRacers <= 0 && !completer.isCompleted) {
-            completer.complete(null);
-          }
+          maybeCompleteNull();
         }
       }).catchError((err) {
-        LogService.warning('Hedged race: YoutubeExplode error for $videoId: $err', tag: 'StreamResolver');
-        pendingRacers--;
-        if (pendingRacers <= 0 && !completer.isCompleted) {
-          completer.complete(null);
+        fallbackActive--;
+        if (!completer.isCompleted) {
+          LogService.warning('Hedged race: YoutubeExplode error for $videoId: $err', tag: 'StreamResolver');
         }
+        maybeCompleteNull();
       });
     }
 
-    void racerDone() {
-      pendingRacers--;
+    void fallbackRacerDone() {
+      fallbackActive--;
       if (!completer.isCompleted) {
-        if (!ytLaunched) {
-          hedgeTimer?.cancel();
+        if (!ytLaunched && fallbackActive <= 0) {
+          ytHedgeTimer?.cancel();
           launchYoutubeExplode();
-        } else if (pendingRacers <= 0) {
-          LogService.warning('Hedged race ended with no streams for $videoId', tag: 'StreamResolver');
-          completer.complete(null);
+        } else {
+          maybeCompleteNull();
         }
       }
     }
 
-    // 7.5-second hard cap from t = 0s
-    raceTimeoutTimer = Timer(const Duration(milliseconds: 7500), () {
+    void launchFallbacks() {
+      if (fallbacksLaunched || completer.isCompleted) return;
+      fallbacksLaunched = true;
+
+      // Racer 1: Direct InnerTube fast path (if safe mode inactive)
+      if (!AntiBotService.isSafeModeActive) {
+        fallbackActive++;
+        _tryInnerTubeFastPath(videoId, quality: quality, client: client).then((url) {
+          if (isCancelled()) {
+            fallbackActive--;
+            return;
+          }
+          if (url != null) {
+            fallbackActive--;
+            win(url, 'InnerTube');
+          } else {
+            fallbackRacerDone();
+          }
+        }).catchError((_) {
+          fallbackRacerDone();
+        });
+      }
+
+      if (skipCompanionProxy) {
+        // Direct retry mode: bypass CompanionProxy completely, launch YoutubeExplode immediately
+        launchYoutubeExplode();
+      } else {
+        // Racer 2: CompanionProxy against healthy instances (up to 2)
+        fallbackActive++;
+        bool proxyCompleted = false;
+
+        Future<String?> executeProxy() async {
+          final instances = getHealthyInstances();
+          for (final inst in instances.take(2)) {
+            if (isCancelled()) return null;
+            LogService.recordBreadcrumb('Hedged race: CompanionProxy started on $inst for $videoId', category: 'stream');
+            try {
+              final url = await _extractAudioFromInstance(
+                inst,
+                videoId,
+                quality: quality,
+                timeout: const Duration(seconds: 4),
+                optimistic: optimistic,
+                client: client,
+                isCancelled: isCancelled,
+              );
+              if (url != null) return url;
+            } catch (_) {}
+          }
+          return null;
+        }
+
+        executeProxy().then((url) {
+          proxyCompleted = true;
+          if (isCancelled()) {
+            fallbackActive--;
+            return;
+          }
+          if (url != null) {
+            fallbackActive--;
+            win(url, 'CompanionProxy');
+          } else {
+            fallbackRacerDone();
+          }
+        }).catchError((_) {
+          proxyCompleted = true;
+          fallbackRacerDone();
+        });
+
+        // Sub-hedge timer: launch YoutubeExplode in parallel if still unresolved
+        ytHedgeTimer = Timer(fallbackHedgeDelay, () {
+          if (!proxyCompleted && !completer.isCompleted) {
+            launchYoutubeExplode();
+          }
+        });
+      }
+    }
+
+    // Hard race cap from t = 0s
+    raceTimeoutTimer = Timer(const Duration(milliseconds: 8500), () {
       if (!completer.isCompleted) {
-        LogService.warning('Hedged race 7.5s hard cap reached for $videoId', tag: 'StreamResolver');
-        debugPrint('StreamResolverService: 7.5s total race cap reached for $videoId');
+        LogService.warning('Hedged race 8.5s hard cap reached for $videoId', tag: 'StreamResolver');
+        debugPrint('StreamResolverService: 8.5s total race cap reached for $videoId');
         completer.complete(null);
       }
     });
 
-    // Racer 1: Direct InnerTube fast path (if safe mode inactive)
-    if (!AntiBotService.isSafeModeActive) {
-      pendingRacers++;
-      _tryInnerTubeFastPath(videoId, quality: quality, client: client).then((url) {
-        if (url != null) {
-          win(url, 'InnerTube');
-        } else {
-          racerDone();
-        }
-      }).catchError((_) {
-        racerDone();
-      });
-    }
-
-    if (skipCompanionProxy) {
-      // Direct retry mode: bypass CompanionProxy completely, launch YoutubeExplode at t = 0.0s
-      launchYoutubeExplode();
-    } else {
-      // Racer 2: CompanionProxy against healthy instance (started at t = 0s)
-      pendingRacers++;
-      bool proxyCompleted = false;
-
-      Future<String?> executeProxy() async {
-        final instances = getHealthyInstances();
-        if (instances.isEmpty) return null;
-        final inst = instances.first;
-        LogService.recordBreadcrumb('Hedged race: CompanionProxy started on $inst for $videoId', category: 'stream');
-        try {
-          return await _extractAudioFromInstance(
-            inst,
-            videoId,
-            quality: quality,
-            timeout: const Duration(seconds: 4),
-            optimistic: optimistic,
-            client: client,
+    if (includeNativeExtractor) {
+      NativeExtractorService.resolveAudioStream(videoId, quality: quality).then((nativeStream) {
+        nativeActive = false;
+        if (completer.isCompleted) return;
+        if (nativeStream != null && nativeStream.url.isNotEmpty) {
+          final itagStr = nativeStream.itag != null ? 'itag: ${nativeStream.itag}, ' : '';
+          final bitrateStr = nativeStream.bitrate != null ? 'bitrate: ${nativeStream.bitrate}kbps, ' : '';
+          final formatStr = nativeStream.format != null ? 'format: ${nativeStream.format}' : '';
+          LogService.recordBreadcrumb(
+            'Stream resolved via NewPipeExtractor for $videoId ($quality: $itagStr$bitrateStr$formatStr)',
+            category: 'stream',
           );
-        } catch (_) {
-          return null;
+          debugPrint(
+            '⚡ Stream resolved via NewPipeExtractor for $videoId ($quality: $itagStr$bitrateStr$formatStr)',
+          );
+          win(nativeStream.url, 'NewPipeExtractor');
+          return;
         }
-      }
-
-      executeProxy().then((url) {
-        proxyCompleted = true;
-        if (url != null) {
-          win(url, 'CompanionProxy');
+        if (!fallbacksLaunched) {
+          newPipeHedgeTimer?.cancel();
+          launchFallbacks();
         } else {
-          racerDone();
+          maybeCompleteNull();
         }
-      }).catchError((_) {
-        proxyCompleted = true;
-        racerDone();
+      }).catchError((e) {
+        nativeActive = false;
+        if (!completer.isCompleted) {
+          LogService.warning(
+            'NewPipeExtractor resolution failed for $videoId: $e, falling back to secondary resolvers',
+            tag: 'StreamResolver',
+          );
+          if (!fallbacksLaunched) {
+            newPipeHedgeTimer?.cancel();
+            launchFallbacks();
+          } else {
+            maybeCompleteNull();
+          }
+        }
       });
 
-      // Hedge timer: at t = 1.5s, if not completed, launch YoutubeExplode in parallel
-      hedgeTimer = Timer(const Duration(milliseconds: 1500), () {
-        if (!proxyCompleted && !completer.isCompleted) {
-          launchYoutubeExplode();
+      newPipeHedgeTimer = Timer(newPipeHedgeDelay, () {
+        if (!completer.isCompleted && !fallbacksLaunched) {
+          LogService.recordBreadcrumb(
+            'NewPipe hedge (${newPipeHedgeDelay.inMilliseconds}ms) triggered fallback race for $videoId',
+            category: 'stream',
+          );
+          launchFallbacks();
         }
       });
+    } else {
+      launchFallbacks();
     }
 
     try {
       final result = await completer.future;
       return result;
     } finally {
-      hedgeTimer?.cancel();
+      newPipeHedgeTimer?.cancel();
+      ytHedgeTimer?.cancel();
       raceTimeoutTimer.cancel();
     }
   }
@@ -1161,6 +1448,7 @@ class StreamResolverService {
   }) async {
     final completer = Completer<String?>();
     int pending = 2;
+    bool isCancelled() => completer.isCompleted;
 
     void handleWinner(String? url, String source) {
       if (url != null && !completer.isCompleted) {
@@ -1183,15 +1471,20 @@ class StreamResolverService {
     }
 
     final instances = getHealthyInstances();
-    final instance = instances.first;
-    _extractAudioFromInstance(
-      instance,
-      videoId,
-      quality: quality,
-      timeout: const Duration(seconds: 4),
-      optimistic: optimistic,
-      client: client,
-    ).then((u) => handleWinner(u, 'CompanionProxy')).catchError((_) => handleWinner(null, 'CompanionProxy'));
+    if (instances.isEmpty) {
+      handleWinner(null, 'CompanionProxy');
+    } else {
+      final instance = instances.first;
+      _extractAudioFromInstance(
+        instance,
+        videoId,
+        quality: quality,
+        timeout: const Duration(seconds: 4),
+        optimistic: optimistic,
+        client: client,
+        isCancelled: isCancelled,
+      ).then((u) => handleWinner(u, 'CompanionProxy')).catchError((_) => handleWinner(null, 'CompanionProxy'));
+    }
 
     return completer.future;
   }
@@ -1211,9 +1504,9 @@ class StreamResolverService {
         DatabaseService.normalizeAudioQuality(quality ?? DatabaseService.getAudioQuality());
     final cacheKey = _cacheKey(videoId, effectiveQuality);
 
-    // 1. STREAM URL CACHE: Instant 0ms return if cached and unexpired
-    final cached = _streamCache[cacheKey];
-    if (cached != null && !cached.isExpired) {
+    // 1. STREAM URL CACHE: Instant 0ms return if cached, unexpired, and >= 20m remaining on googlevideo URLs
+    final cached = _getValidCachedStream(cacheKey);
+    if (cached != null) {
       final isProxy = cached.url.contains('127.0.0.1') ||
           _activeInstances.any((inst) => cached.url.startsWith(inst));
       if (!skipCompanionProxy || !isProxy) {
@@ -1285,34 +1578,19 @@ class StreamResolverService {
       category: 'stream',
     );
 
-    // Primary path (Android, user-initiated & speculative):
-    // Resolve via on-device TeamNewPipe/NewPipeExtractor directly on the user's IP.
-    try {
-      final nativeStream =
-          await NativeExtractorService.resolveAudioStream(videoId, quality: quality);
-      if (nativeStream != null && nativeStream.url.isNotEmpty) {
-        final itagStr = nativeStream.itag != null ? 'itag: ${nativeStream.itag}, ' : '';
-        final bitrateStr = nativeStream.bitrate != null ? 'bitrate: ${nativeStream.bitrate}kbps, ' : '';
-        final formatStr = nativeStream.format != null ? 'format: ${nativeStream.format}' : '';
-        LogService.recordBreadcrumb(
-          'Stream resolved via NewPipeExtractor for $videoId ($quality: $itagStr$bitrateStr$formatStr)',
-          category: 'stream',
-        );
-        debugPrint(
-          '⚡ Stream resolved via NewPipeExtractor for $videoId ($quality: $itagStr$bitrateStr$formatStr)',
-        );
-        _saveToCache(videoId, quality, nativeStream.url);
-        return nativeStream.url;
-      }
-    } catch (e) {
-      LogService.warning(
-        'NewPipeExtractor resolution failed for $videoId: $e, falling back to secondary resolvers',
-        tag: 'StreamResolver',
-      );
-    }
-
     if (isSpeculative) {
-      // Speculative pre-warming only executes fast solvers
+      // Speculative pre-warming caps NewPipe wait and only executes fast solvers
+      try {
+        final nativeStream = await NativeExtractorService.resolveAudioStream(
+          videoId,
+          quality: quality,
+        ).timeout(const Duration(milliseconds: 2000), onTimeout: () => null);
+        if (nativeStream != null && nativeStream.url.isNotEmpty) {
+          _saveToCache(videoId, quality, nativeStream.url);
+          return nativeStream.url;
+        }
+      } catch (_) {}
+
       final racedUrl = await _raceFastSolvers(
         videoId,
         quality: quality,
@@ -1326,12 +1604,13 @@ class StreamResolverService {
       throw Exception('Speculative stream resolution skipped heavy fallbacks for $videoId');
     }
 
-    // User-initiated resolution: Hedged parallel race
+    // User-initiated resolution: Hedged parallel race (NewPipe hedged at ~1s into InnerTube/Invidious/YoutubeExplode)
     final racedUrl = await _hedgedParallelRace(
       videoId,
       quality: quality,
       optimistic: optimistic,
       skipCompanionProxy: skipCompanionProxy,
+      includeNativeExtractor: true,
       client: effectiveClient,
     );
     if (racedUrl != null) {
@@ -1475,7 +1754,7 @@ class StreamResolverService {
     final effectiveQuality =
         DatabaseService.normalizeAudioQuality(quality ?? DatabaseService.getAudioQuality());
     final cacheKey = _cacheKey(videoId, effectiveQuality);
-    if (_streamCache.containsKey(cacheKey) && !_streamCache[cacheKey]!.isExpired) return;
+    if (_getValidCachedStream(cacheKey) != null) return;
     if (isSpeculative && (_activeUserResolutions > 0 || _activeSpeculativeCount >= 1)) {
       debugPrint('StreamResolverService: Skipping speculative preWarm for $videoId (busy)');
       return;

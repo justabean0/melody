@@ -76,6 +76,16 @@ class MiniPlayer extends StatelessWidget {
                                           ),
                                           width: 44,
                                           height: 44,
+                                          memCacheWidth:
+                                              ThumbnailUtils.memCacheDimension(
+                                            context,
+                                            44,
+                                          ),
+                                          memCacheHeight:
+                                              ThumbnailUtils.memCacheDimension(
+                                            context,
+                                            44,
+                                          ),
                                           fit: BoxFit.cover,
                                           placeholder: (_, __) => Container(
                                             width: 44,
@@ -238,45 +248,46 @@ class _MiniPlayerProgressTrack extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    return Selector<PlaybackProvider,
-        ({Duration position, Duration duration, bool isLoading})>(
+    return Selector<PlaybackProvider, ({Duration duration, bool isLoading})>(
       selector: (_, playback) => (
-        position: playback.position,
         duration: playback.duration,
         isLoading: playback.isLoading,
       ),
-      builder: (_, state, __) {
-        final double progress =
-            (state.isLoading || state.duration.inMilliseconds <= 0)
-                ? 0.0
-                : (state.position.inMilliseconds /
-                        state.duration.inMilliseconds)
-                    .clamp(0.0, 1.0);
+      builder: (context, state, _) {
+        return PlaybackPositionBuilder(
+          builder: (_, position, __) {
+            final double progress =
+                (state.isLoading || state.duration.inMilliseconds <= 0)
+                    ? 0.0
+                    : (position.inMilliseconds / state.duration.inMilliseconds)
+                        .clamp(0.0, 1.0);
 
-        return ClipRRect(
-          borderRadius: BorderRadius.circular(999),
-          child: SizedBox(
-            height: 3,
-            width: double.infinity,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: colorScheme.onPrimaryContainer.withValues(alpha: 0.18),
-              ),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: FractionallySizedBox(
-                  widthFactor: progress,
-                  heightFactor: 1.0,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: colorScheme.primary,
-                      borderRadius: BorderRadius.circular(999),
+            return ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              child: SizedBox(
+                height: 3,
+                width: double.infinity,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: colorScheme.onPrimaryContainer.withValues(alpha: 0.18),
+                  ),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: FractionallySizedBox(
+                      widthFactor: progress,
+                      heightFactor: 1.0,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: colorScheme.primary,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-          ),
+            );
+          },
         );
       },
     );

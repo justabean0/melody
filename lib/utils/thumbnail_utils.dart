@@ -1,5 +1,20 @@
+import 'package:flutter/widgets.dart';
+
 /// Utility for upgrading low-resolution YouTube Music / Google CDN artwork to high-resolution.
 class ThumbnailUtils {
+  static const int maxMemCachePx = 600;
+
+  /// Computes a bounded decoded bitmap dimension (`logicalSize * dpr`, capped at [maxPx]).
+  static int memCacheDimension(
+    BuildContext context,
+    double logicalSize, {
+    int maxPx = maxMemCachePx,
+  }) {
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final scaled = (logicalSize * dpr).round();
+    if (scaled <= 1) return 1;
+    return scaled > maxPx ? maxPx : scaled;
+  }
   static final RegExp _googleUserContentSizePattern =
       RegExp(r'^(https://(?:lh3|yt3)\.googleusercontent\.com/[^?]*?)=(?:w\d+-h\d+|s\d+)[^?]*(\?.*)?$');
 

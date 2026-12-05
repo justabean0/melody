@@ -20,8 +20,15 @@ import 'ui/screens/search_screen.dart';
 import 'ui/screens/library_screen.dart';
 import 'ui/screens/settings_screen.dart';
 
+/// Configures global decoded image cache caps to bound long-session RAM usage.
+void configureImageCache() {
+  PaintingBinding.instance.imageCache.maximumSize = 250;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 60 << 20;
+}
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  configureImageCache();
   LogService.init();
 
   FlutterError.onError = (FlutterErrorDetails details) {

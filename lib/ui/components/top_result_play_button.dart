@@ -88,24 +88,26 @@ class _ScopedProgressRingHost extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Selector<PlaybackProvider,
-        ({Duration position, Duration duration, bool isLoading})>(
+    return Selector<PlaybackProvider, ({Duration duration, bool isLoading})>(
       selector: (_, playback) => (
-        position: playback.position,
         duration: playback.duration,
         isLoading: playback.isLoading,
       ),
       builder: (_, playbackState, __) {
-        final progress = playbackState.duration > Duration.zero
-            ? (playbackState.position.inMilliseconds /
-                    playbackState.duration.inMilliseconds)
-                .clamp(0.0, 1.0)
-            : 0.0;
-        return _TopResultProgressRing(
-          progress: progress,
-          isLoading: playbackState.isLoading,
-          buttonDiameter: buttonDiameter,
-          strokeWidth: strokeWidth,
+        return PlaybackPositionBuilder(
+          builder: (_, position, __) {
+            final progress = playbackState.duration > Duration.zero
+                ? (position.inMilliseconds /
+                        playbackState.duration.inMilliseconds)
+                    .clamp(0.0, 1.0)
+                : 0.0;
+            return _TopResultProgressRing(
+              progress: progress,
+              isLoading: playbackState.isLoading,
+              buttonDiameter: buttonDiameter,
+              strokeWidth: strokeWidth,
+            );
+          },
         );
       },
     );

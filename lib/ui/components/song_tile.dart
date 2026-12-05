@@ -35,6 +35,7 @@ class SongTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
+    final thumbCachePx = ThumbnailUtils.memCacheDimension(context, 48);
     final equalizerColor = colorScheme.brightness == Brightness.dark
         ? colorScheme.primary
         : HSLColor.fromColor(colorScheme.primary).withLightness(0.72).toColor();
@@ -69,6 +70,8 @@ class SongTile extends StatelessWidget {
                         imageUrl: ThumbnailUtils.upgradeUrl(song.thumbnailUrl, size: 544),
                         width: 48,
                         height: 48,
+                        memCacheWidth: thumbCachePx,
+                        memCacheHeight: thumbCachePx,
                         fit: BoxFit.cover,
                         placeholder: (_, __) => Container(
                           width: 48,

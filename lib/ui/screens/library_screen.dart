@@ -489,6 +489,16 @@ class _LibraryScreenState extends State<LibraryScreen>
                                   imageUrl: coverUrl,
                                   width: 56,
                                   height: 56,
+                                  memCacheWidth:
+                                      ThumbnailUtils.memCacheDimension(
+                                    context,
+                                    56,
+                                  ),
+                                  memCacheHeight:
+                                      ThumbnailUtils.memCacheDimension(
+                                    context,
+                                    56,
+                                  ),
                                   fit: BoxFit.cover,
                                   placeholder: (_, __) => Container(
                                     width: 56,
@@ -1960,6 +1970,18 @@ class _PlaytimeHeroCardState extends State<_PlaytimeHeroCard> {
                                                         ),
                                                         width: 36,
                                                         height: 36,
+                                                        memCacheWidth:
+                                                            ThumbnailUtils
+                                                                .memCacheDimension(
+                                                          context,
+                                                          36,
+                                                        ),
+                                                        memCacheHeight:
+                                                            ThumbnailUtils
+                                                                .memCacheDimension(
+                                                          context,
+                                                          36,
+                                                        ),
                                                         fit: BoxFit.cover,
                                                         placeholder: (_, __) =>
                                                             Container(

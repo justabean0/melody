@@ -200,6 +200,12 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                 child: thumb.isNotEmpty
                     ? CachedNetworkImage(
                         imageUrl: ThumbnailUtils.upgradeUrl(thumb, size: 1080),
+                        width: 130,
+                        height: 130,
+                        memCacheWidth:
+                            ThumbnailUtils.memCacheDimension(context, 130),
+                        memCacheHeight:
+                            ThumbnailUtils.memCacheDimension(context, 130),
                         fit: BoxFit.cover,
                         placeholder: (_, __) => Container(
                           color: colorScheme.surfaceContainerHighest,

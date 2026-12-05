@@ -336,6 +336,12 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
                 child: thumb.isNotEmpty
                     ? CachedNetworkImage(
                         imageUrl: ThumbnailUtils.upgradeUrl(thumb, size: 1080),
+                        width: 190,
+                        height: 190,
+                        memCacheWidth:
+                            ThumbnailUtils.memCacheDimension(context, 190),
+                        memCacheHeight:
+                            ThumbnailUtils.memCacheDimension(context, 190),
                         fit: BoxFit.cover,
                         placeholder: (_, __) => Container(
                           color: colorScheme.surfaceContainerHighest,

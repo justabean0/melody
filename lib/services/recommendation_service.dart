@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import '../models/browse_result.dart';
@@ -42,10 +43,22 @@ class UserTasteProfile {
 }
 
 class RecommendationService {
-  static final Map<String, List<MoodGenreItem>> _moodGenreCache = {};
-  static final Map<String, List<BrowseMediaItem>> _featuredBrowseCache = {};
-  static final Map<String, DateTime> _featuredBrowseCacheTime = {};
+  static const int maxMoodGenreCacheEntries = 16;
+  static const int maxFeaturedBrowseCacheEntries = 16;
+  static const Duration _moodGenreCacheTtl = Duration(minutes: 30);
   static const Duration _browseCacheTtl = Duration(minutes: 10);
+
+  static final LinkedHashMap<String, ({List<MoodGenreItem> items, DateTime cachedAt})>
+      _moodGenreCache = LinkedHashMap();
+  static final LinkedHashMap<String, List<BrowseMediaItem>> _featuredBrowseCache =
+      LinkedHashMap();
+  static final Map<String, DateTime> _featuredBrowseCacheTime = {};
+
+  @visibleForTesting
+  static int get moodGenreCacheLength => _moodGenreCache.length;
+
+  @visibleForTesting
+  static int get featuredBrowseCacheLength => _featuredBrowseCache.length;
 
   static const List<String> _englishExcludedHubTerms = [
     'indian',
@@ -565,16 +578,64 @@ class RecommendationService {
     );
   }
 
+  static void _pruneMoodGenreCache(DateTime now) {
+    _moodGenreCache.removeWhere(
+      (_, entry) => now.difference(entry.cachedAt) >= _moodGenreCacheTtl,
+    );
+  }
+
+  static void _pruneFeaturedBrowseCache(DateTime now) {
+    final expiredKeys = _featuredBrowseCache.keys.where((k) {
+      final ts = _featuredBrowseCacheTime[k];
+      return ts == null || now.difference(ts) >= _browseCacheTtl;
+    }).toList();
+    for (final k in expiredKeys) {
+      _featuredBrowseCache.remove(k);
+      _featuredBrowseCacheTime.remove(k);
+    }
+  }
+
+  static void _saveFeaturedBrowseCache(
+    String cacheKey,
+    List<BrowseMediaItem> items, {
+    required DateTime cachedAt,
+  }) {
+    _pruneFeaturedBrowseCache(DateTime.now());
+    _featuredBrowseCache.remove(cacheKey);
+    while (_featuredBrowseCache.length >= maxFeaturedBrowseCacheEntries) {
+      final oldestKey = _featuredBrowseCache.keys.first;
+      _featuredBrowseCache.remove(oldestKey);
+      _featuredBrowseCacheTime.remove(oldestKey);
+    }
+    _featuredBrowseCache[cacheKey] = List<BrowseMediaItem>.unmodifiable(items);
+    _featuredBrowseCacheTime[cacheKey] = cachedAt;
+  }
+
   /// Caches and returns moods and genres for the specified locale
   static Future<List<MoodGenreItem>> getCachedMoodsAndGenres(String gl, String hl) async {
     final key = '$gl:$hl';
-    if (_moodGenreCache.containsKey(key) && _moodGenreCache[key]!.isNotEmpty) {
-      return _moodGenreCache[key]!;
+    final now = DateTime.now();
+    _pruneMoodGenreCache(now);
+
+    final cached = _moodGenreCache.remove(key);
+    if (cached != null &&
+        cached.items.isNotEmpty &&
+        now.difference(cached.cachedAt) < _moodGenreCacheTtl) {
+      _moodGenreCache[key] = cached;
+      return cached.items;
     }
     try {
       final items = await InnerTubeService.getMoodsAndGenres(gl: gl, hl: hl);
       if (items.isNotEmpty) {
-        _moodGenreCache[key] = items;
+        _pruneMoodGenreCache(DateTime.now());
+        _moodGenreCache.remove(key);
+        while (_moodGenreCache.length >= maxMoodGenreCacheEntries) {
+          _moodGenreCache.remove(_moodGenreCache.keys.first);
+        }
+        _moodGenreCache[key] = (
+          items: List<MoodGenreItem>.unmodifiable(items),
+          cachedAt: DateTime.now(),
+        );
       }
       return items;
     } catch (_) {
@@ -936,23 +997,27 @@ class RecommendationService {
     final cacheKey = effectiveLangs.join(',');
     final diskKey = 'lang:$cacheKey';
 
+    final now = DateTime.now();
+    _pruneFeaturedBrowseCache(now);
+
     if (!forceRefresh) {
       final memTime = _featuredBrowseCacheTime[cacheKey];
       final memFresh =
-          memTime != null && DateTime.now().difference(memTime) < _browseCacheTtl;
+          memTime != null && now.difference(memTime) < _browseCacheTtl;
       if (memFresh &&
           _featuredBrowseCache.containsKey(cacheKey) &&
           _featuredBrowseCache[cacheKey]!.isNotEmpty) {
-        return _featuredBrowseCache[cacheKey]!;
+        final hit = _featuredBrowseCache.remove(cacheKey)!;
+        _featuredBrowseCache[cacheKey] = hit;
+        return hit;
       }
 
       final diskTime = DatabaseService.getCachedBrowseTimestamp(diskKey);
       final diskFresh =
-          diskTime != null && DateTime.now().difference(diskTime) < _browseCacheTtl;
+          diskTime != null && now.difference(diskTime) < _browseCacheTtl;
       final diskItems = DatabaseService.getCachedBrowseItems(diskKey);
       if (diskFresh && diskItems.isNotEmpty) {
-        _featuredBrowseCache[cacheKey] = diskItems;
-        _featuredBrowseCacheTime[cacheKey] = diskTime;
+        _saveFeaturedBrowseCache(cacheKey, diskItems, cachedAt: diskTime);
         return diskItems;
       }
     }
@@ -1104,8 +1169,7 @@ class RecommendationService {
     }
 
     if (items.isNotEmpty) {
-      _featuredBrowseCache[cacheKey] = items;
-      _featuredBrowseCacheTime[cacheKey] = DateTime.now();
+      _saveFeaturedBrowseCache(cacheKey, items, cachedAt: DateTime.now());
       await DatabaseService.saveCachedBrowseItems(diskKey, items);
       return items;
     }

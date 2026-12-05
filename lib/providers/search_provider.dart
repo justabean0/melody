@@ -29,8 +29,17 @@ class SearchProvider extends ChangeNotifier {
   bool _hasSearched = false;
   bool get hasSearched => _hasSearched;
 
+  bool _isDisposed = false;
+
   SearchProvider() {
     _loadHistory();
+  }
+
+  @override
+  void dispose() {
+    _isDisposed = true;
+    _searchRequestToken++;
+    super.dispose();
   }
 
   void _loadHistory() {
@@ -60,7 +69,7 @@ class SearchProvider extends ChangeNotifier {
     }
 
     final list = await InnerTubeService.getSearchSuggestions(text);
-    if (token != _searchRequestToken) return;
+    if (_isDisposed || token != _searchRequestToken) return;
     if (_query == text) {
       // Exclude items that are already in matching search history to prevent duplicates
       final historyMatches = getMatchingHistory(text).map((h) => h.toLowerCase()).toSet();
@@ -86,19 +95,19 @@ class SearchProvider extends ChangeNotifier {
 
     // Save to persistent search history immediately
     await DatabaseService.addSearchHistory(clean);
+    if (_isDisposed || token != _searchRequestToken) return;
     _history = DatabaseService.getSearchHistory();
-    if (token != _searchRequestToken) return;
     notifyListeners();
 
     try {
       final res = await InnerTubeService.search(clean, filter: _filter);
-      if (token != _searchRequestToken) return;
+      if (_isDisposed || token != _searchRequestToken) return;
       _results = res;
     } catch (_) {
-      if (token != _searchRequestToken) return;
+      if (_isDisposed || token != _searchRequestToken) return;
       _results = const SearchResult();
     } finally {
-      if (token == _searchRequestToken) {
+      if (!_isDisposed && token == _searchRequestToken) {
         _isLoading = false;
         notifyListeners();
       }

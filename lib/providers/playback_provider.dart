@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 import '../models/lyrics.dart';
 import '../models/song.dart';
 import '../services/audio_service.dart';
@@ -10,6 +12,10 @@ class PlaybackProvider extends ChangeNotifier {
       Expando<double>('melody_playback_speed');
   static final Expando<MelodyAudioService> _serviceByProvider =
       Expando<MelodyAudioService>('melody_playback_service');
+  static final Expando<ValueNotifier<Duration>> _positionNotifierByProvider =
+      Expando<ValueNotifier<Duration>>('melody_position_notifier');
+  static final Expando<ValueNotifier<Duration>> _bufferedNotifierByProvider =
+      Expando<ValueNotifier<Duration>>('melody_buffered_notifier');
 
   /// Optional test hook allowing mock PlaybackProviders to handle queue reorders.
   @visibleForTesting
@@ -65,7 +71,25 @@ class PlaybackProvider extends ChangeNotifier {
     return autoplayQueuedIdsByProvider[provider]?.contains(songId) ?? false;
   }
 
-  final MelodyAudioService _audioService = MelodyAudioService();
+  /// Returns the narrow position [ValueListenable] for real [PlaybackProvider]
+  /// instances, or null for `implements PlaybackProvider` test mocks.
+  static ValueListenable<Duration>? positionListenableOf(
+    PlaybackProvider provider,
+  ) =>
+      _positionNotifierByProvider[provider];
+
+  /// Returns the narrow buffered-position [ValueListenable] for real
+  /// [PlaybackProvider] instances, or null for test mocks.
+  static ValueListenable<Duration>? bufferedPositionListenableOf(
+    PlaybackProvider provider,
+  ) =>
+      _bufferedNotifierByProvider[provider];
+
+  final MelodyAudioService _audioService;
+  final ValueNotifier<Duration> _positionNotifier =
+      ValueNotifier<Duration>(Duration.zero);
+  final ValueNotifier<Duration> _bufferedPositionNotifier =
+      ValueNotifier<Duration>(Duration.zero);
 
   Song? get currentSong => _audioService.currentSong;
   List<Song> get queue => _audioService.queue;
@@ -84,38 +108,62 @@ class PlaybackProvider extends ChangeNotifier {
   bool _isLoadingLyrics = false;
   bool get isLoadingLyrics => _isLoadingLyrics;
 
-  StreamSubscription? _posSub;
-  StreamSubscription? _stateSub;
-  StreamSubscription? _songSub;
+  bool _isDisposed = false;
+  StreamSubscription<Duration>? _posSub;
+  StreamSubscription<void>? _stateSub;
+  StreamSubscription<Song?>? _songSub;
 
-  PlaybackProvider() {
+  PlaybackProvider({MelodyAudioService? audioService, bool restoreSession = true})
+      : _audioService = audioService ?? MelodyAudioService() {
     _serviceByProvider[this] = _audioService;
     _speedByProvider[this] = _audioService.playbackSpeed;
+    _positionNotifier.value = _audioService.position;
+    _bufferedPositionNotifier.value = _audioService.bufferedPosition;
+    _positionNotifierByProvider[this] = _positionNotifier;
+    _bufferedNotifierByProvider[this] = _bufferedPositionNotifier;
     _audioService.init();
 
-    _posSub = _audioService.onPositionChange.listen((_) {
-      notifyListeners();
+    // High-frequency position & bufferedPosition ticks update ONLY narrow ValueNotifiers;
+    // they NEVER trigger notifyListeners() on PlaybackProvider.
+    _posSub = _audioService.onPositionChange.listen((pos) {
+      if (!_isDisposed && _positionNotifier.value != pos) {
+        _positionNotifier.value = pos;
+      }
     });
+    _audioService.bufferedPositionListenable.addListener(_onBufferedPositionChanged);
 
     _stateSub = _audioService.onStateChange.listen((_) {
-      notifyListeners();
+      if (!_isDisposed) notifyListeners();
     });
 
     _songSub = _audioService.onSongChange.listen((song) {
-      _onSongChanged(song);
+      if (!_isDisposed) _onSongChanged(song);
     });
 
-    _restoreSession();
+    if (restoreSession) {
+      _restoreSession();
+    }
+  }
+
+  void _onBufferedPositionChanged() {
+    if (_isDisposed) return;
+    final buffered = _audioService.bufferedPosition;
+    if (_bufferedPositionNotifier.value != buffered) {
+      _bufferedPositionNotifier.value = buffered;
+    }
   }
 
   Future<void> _restoreSession() async {
     final restored = await _audioService.restoreLastSession();
-    if (restored) {
+    if (restored && !_isDisposed) {
+      _positionNotifier.value = _audioService.position;
+      _bufferedPositionNotifier.value = _audioService.bufferedPosition;
       notifyListeners();
     }
   }
 
   void _onSongChanged(Song? song) {
+    if (_isDisposed) return;
     if (song == null) {
       _lastLyricsSongId = null;
       _lyrics = null;
@@ -131,21 +179,27 @@ class PlaybackProvider extends ChangeNotifier {
   }
 
   Future<void> _loadLyrics(Song song) async {
+    if (_isDisposed) return;
     _isLoadingLyrics = true;
     _lyrics = null;
     notifyListeners();
 
     try {
-      _lyrics = await LyricsService.fetchLyrics(
+      final fetched = await LyricsService.fetchLyrics(
         title: song.title,
         artist: song.artist,
         durationSeconds: song.duration,
       );
+      if (_isDisposed || _lastLyricsSongId != song.id) return;
+      _lyrics = fetched;
     } catch (_) {
+      if (_isDisposed || _lastLyricsSongId != song.id) return;
       _lyrics = null;
     } finally {
-      _isLoadingLyrics = false;
-      notifyListeners();
+      if (!_isDisposed) {
+        _isLoadingLyrics = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -214,10 +268,57 @@ class PlaybackProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    _isDisposed = true;
     _posSub?.cancel();
     _stateSub?.cancel();
     _songSub?.cancel();
+    _audioService.bufferedPositionListenable.removeListener(_onBufferedPositionChanged);
+    _positionNotifier.dispose();
+    _bufferedPositionNotifier.dispose();
     _audioService.dispose();
     super.dispose();
+  }
+}
+
+/// Narrow builder that listens ONLY to high-frequency position / buffered ticks
+/// via [ValueListenableBuilder] on real [PlaybackProvider] instances, falling back
+/// to a scoped [Selector] for mock providers in widget tests.
+class PlaybackPositionBuilder extends StatelessWidget {
+  final Widget Function(
+    BuildContext context,
+    Duration position,
+    Duration bufferedPosition,
+  ) builder;
+
+  const PlaybackPositionBuilder({
+    super.key,
+    required this.builder,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final playback = context.read<PlaybackProvider>();
+    final posListenable = PlaybackProvider.positionListenableOf(playback);
+    final bufListenable = PlaybackProvider.bufferedPositionListenableOf(playback);
+
+    if (posListenable != null) {
+      return ValueListenableBuilder<Duration>(
+        valueListenable: posListenable,
+        builder: (ctx, pos, _) {
+          if (bufListenable == null) {
+            return builder(ctx, pos, Duration.zero);
+          }
+          return ValueListenableBuilder<Duration>(
+            valueListenable: bufListenable,
+            builder: (ctx2, buffered, _) => builder(ctx2, pos, buffered),
+          );
+        },
+      );
+    }
+
+    return Selector<PlaybackProvider, Duration>(
+      selector: (_, p) => p.position,
+      builder: (ctx, pos, _) => builder(ctx, pos, Duration.zero),
+    );
   }
 }

@@ -62,8 +62,19 @@ typedef AdaptiveColorSchemeLoader = Future<ColorScheme> Function(
   Brightness brightness,
 );
 
+class _AdaptiveCacheEntry {
+  final ColorScheme scheme;
+  final DateTime cachedAt;
+
+  const _AdaptiveCacheEntry({
+    required this.scheme,
+    required this.cachedAt,
+  });
+}
+
 class ThemeProvider extends ChangeNotifier {
   static const int maxAdaptiveCacheEntries = 64;
+  static const Duration adaptiveCacheTtl = Duration(hours: 2);
   static const Color monochromeAccentColor = Color(0xFF71717A);
 
   static const List<AccentPreset> accentPresets = [
@@ -169,8 +180,8 @@ class ThemeProvider extends ChangeNotifier {
   late bool _adaptivePlayerTint;
 
   final AdaptiveColorSchemeLoader _adaptiveSchemeLoader;
-  final LinkedHashMap<String, ColorScheme> _adaptiveSchemeCache =
-      LinkedHashMap<String, ColorScheme>();
+  final LinkedHashMap<String, _AdaptiveCacheEntry> _adaptiveSchemeCache =
+      LinkedHashMap<String, _AdaptiveCacheEntry>();
   final Map<String, Future<ColorScheme?>> _inFlightAdaptiveRequests = {};
 
   ThemeMode get themeMode => _themeMode;
@@ -303,11 +314,18 @@ class ThemeProvider extends ChangeNotifier {
     _inFlightAdaptiveRequests.clear();
   }
 
+  void _pruneExpiredAdaptiveEntries(DateTime now) {
+    _adaptiveSchemeCache.removeWhere(
+      (_, entry) => now.difference(entry.cachedAt) >= adaptiveCacheTtl,
+    );
+  }
+
   /// Resolves a subtly artwork-tinted [ColorScheme] for `PlayerScreen`, falling
   /// back to null whenever Adaptive Player Tint is off or artwork cannot load.
   Future<ColorScheme?> resolveAdaptivePlayerScheme({
     required String thumbnailUrl,
     required ColorScheme baseScheme,
+    DateTime? nowOverride,
   }) async {
     if (!_adaptivePlayerTint) return null;
 
@@ -317,15 +335,18 @@ class ThemeProvider extends ChangeNotifier {
       return null;
     }
 
+    final now = nowOverride ?? DateTime.now();
+    _pruneExpiredAdaptiveEntries(now);
+
     final normalizedUrl = ThumbnailUtils.upgradeUrl(trimmed, size: 544);
     final cacheKey = '$normalizedUrl|${baseScheme.brightness.name}';
 
     final cached = _adaptiveSchemeCache.remove(cacheKey);
-    if (cached != null) {
+    if (cached != null && now.difference(cached.cachedAt) < adaptiveCacheTtl) {
       _adaptiveSchemeCache[cacheKey] = cached;
       return applyAdaptivePlayerTint(
         baseScheme,
-        cached,
+        cached.scheme,
         surfaceStyle: _surfaceStyle,
       );
     }
@@ -343,16 +364,24 @@ class ThemeProvider extends ChangeNotifier {
 
     final Future<ColorScheme?> future = () async {
       try {
-        final provider = CachedNetworkImageProvider(normalizedUrl);
+        final provider = CachedNetworkImageProvider(
+          normalizedUrl,
+          maxWidth: 256,
+          maxHeight: 256,
+        );
         final scheme = await _adaptiveSchemeLoader(
           provider,
           baseScheme.brightness,
         ).timeout(const Duration(seconds: 6));
 
-        if (_adaptiveSchemeCache.length >= maxAdaptiveCacheEntries) {
+        _pruneExpiredAdaptiveEntries(now);
+        while (_adaptiveSchemeCache.length >= maxAdaptiveCacheEntries) {
           _adaptiveSchemeCache.remove(_adaptiveSchemeCache.keys.first);
         }
-        _adaptiveSchemeCache[cacheKey] = scheme;
+        _adaptiveSchemeCache[cacheKey] = _AdaptiveCacheEntry(
+          scheme: scheme,
+          cachedAt: now,
+        );
         return scheme;
       } catch (_) {
         return null;

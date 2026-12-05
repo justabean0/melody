@@ -46,6 +46,38 @@ class MelodyAudioService {
   Future<List<Song>>? _inflightAutoplayFuture;
   String? _inflightAutoplaySeedId;
 
+  StreamSubscription<PlayerState>? _playerStateSub;
+  StreamSubscription<Duration>? _positionSub;
+  StreamSubscription<Duration>? _bufferedPositionSub;
+  StreamSubscription<Duration?>? _durationSub;
+  StreamSubscription<void>? _noisySub;
+  bool _methodChannelRegistered = false;
+
+  Timer? _startupStallTimer;
+  int? _watchdogArmedToken;
+  bool _startupStallRetriedForCurrentTrack = false;
+  bool _hasHadPlaybackProgress = false;
+  String? _lastPrefetchedQueueTargetKey;
+  String? _lastProgressPrewarmKey;
+
+  /// Configurable startup stall watchdog threshold (3.5s default) for tests.
+  @visibleForTesting
+  Duration startupStallTimeout = const Duration(milliseconds: 3500);
+
+  /// Optional test override for stream URL resolution (used by stall-recovery tests).
+  @visibleForTesting
+  Future<String> Function(
+    String videoId, {
+    String? songTitle,
+    String? artist,
+    bool optimistic,
+    bool skipCompanionProxy,
+  })? streamResolverOverride;
+
+  /// Optional test hook to observe next-track pre-warm invocations hermetically.
+  @visibleForTesting
+  Future<void> Function(Song song)? prewarmHandlerOverride;
+
   /// Optional test override for autoplay recommendation resolution.
   @visibleForTesting
   Future<List<Song>> Function(
@@ -97,6 +129,14 @@ class MelodyAudioService {
   Duration _duration = Duration.zero;
   Duration get duration => _duration;
 
+  Duration get bufferedPosition => _bufferedPositionNotifier.value;
+
+  final ValueNotifier<Duration> _positionNotifier = ValueNotifier<Duration>(Duration.zero);
+  ValueListenable<Duration> get positionListenable => _positionNotifier;
+
+  final ValueNotifier<Duration> _bufferedPositionNotifier = ValueNotifier<Duration>(Duration.zero);
+  ValueListenable<Duration> get bufferedPositionListenable => _bufferedPositionNotifier;
+
   double _playbackSpeed = 1.0;
   double get playbackSpeed => _playbackSpeed;
 
@@ -114,12 +154,196 @@ class MelodyAudioService {
   final _positionChangeController = StreamController<Duration>.broadcast();
   Stream<Duration> get onPositionChange => _positionChangeController.stream;
 
+  void _emitSongChange(Song? song) {
+    if (!_isDisposed && !_songChangeController.isClosed) {
+      _songChangeController.add(song);
+    }
+  }
+
+  void _emitStateChange() {
+    if (!_isDisposed && !_stateChangeController.isClosed) {
+      _stateChangeController.add(null);
+    }
+  }
+
+  void _emitPositionChange(Duration pos) {
+    _positionNotifier.value = pos;
+    if (!_isDisposed && !_positionChangeController.isClosed) {
+      _positionChangeController.add(pos);
+    }
+  }
+
+  void _setBufferedPosition(Duration buffered) {
+    if (_bufferedPositionNotifier.value != buffered) {
+      _bufferedPositionNotifier.value = buffered;
+    }
+  }
+
+  Duration _safeBufferedPosition() {
+    try {
+      return _player.bufferedPosition;
+    } catch (_) {
+      return _bufferedPositionNotifier.value;
+    }
+  }
+
+  void _cancelStartupStallWatchdog() {
+    _startupStallTimer?.cancel();
+    _startupStallTimer = null;
+    _watchdogArmedToken = null;
+  }
+
+  void _armStartupStallWatchdogIfNeeded(ProcessingState processingState) {
+    if (_isDisposed ||
+        _isPausedByUser ||
+        _startupStallRetriedForCurrentTrack ||
+        _hasHadPlaybackProgress) {
+      return;
+    }
+    final song = _currentSong;
+    if (song == null || _isLocalTrack(song)) return;
+    if (processingState != ProcessingState.buffering) return;
+    if (_safeBufferedPosition() > Duration.zero || _position > Duration.zero) {
+      return;
+    }
+    final token = _playOperationToken;
+    if (_startupStallTimer != null && _watchdogArmedToken == token) return;
+
+    _cancelStartupStallWatchdog();
+    _watchdogArmedToken = token;
+    _startupStallTimer = Timer(startupStallTimeout, () {
+      unawaited(_handleStartupStall(token));
+    });
+  }
+
+  Future<String> _resolveStreamUrl(
+    Song song, {
+    required bool optimistic,
+    bool skipCompanionProxy = false,
+  }) {
+    final override = streamResolverOverride;
+    if (override != null) {
+      return override(
+        song.id,
+        songTitle: song.title,
+        artist: song.artist,
+        optimistic: optimistic,
+        skipCompanionProxy: skipCompanionProxy,
+      );
+    }
+    return StreamResolverService.resolveAudioStreamUrl(
+      song.id,
+      songTitle: song.title,
+      artist: song.artist,
+      optimistic: optimistic,
+      skipCompanionProxy: skipCompanionProxy,
+    );
+  }
+
+  Future<void> _handleStartupStall(int stalledToken) async {
+    _startupStallTimer = null;
+    _watchdogArmedToken = null;
+    if (_isDisposed ||
+        _isPausedByUser ||
+        stalledToken != _playOperationToken ||
+        _startupStallRetriedForCurrentTrack ||
+        _hasHadPlaybackProgress) {
+      return;
+    }
+    final song = _currentSong;
+    if (song == null || _isLocalTrack(song)) return;
+    if (_player.processingState != ProcessingState.buffering ||
+        _safeBufferedPosition() > Duration.zero ||
+        _position > Duration.zero) {
+      return;
+    }
+
+    _startupStallRetriedForCurrentTrack = true;
+    final retryToken = ++_playOperationToken;
+    _isLoading = true;
+    _emitStateChange();
+
+    LogService.warning(
+      'Startup buffering stalled for ${startupStallTimeout.inMilliseconds}ms at 0ms buffered on ${song.id}. Purging cached URL and re-resolving fresh...',
+      tag: 'AudioPlayer',
+    );
+    debugPrint(
+      'AudioService: Startup buffering stalled on ${song.id}; purging cache and re-resolving fresh...',
+    );
+
+    try {
+      await _player.stop();
+    } catch (_) {}
+    if (_isDisposed || _isPausedByUser || retryToken != _playOperationToken) {
+      return;
+    }
+
+    StreamResolverService.invalidateCache(song.id);
+
+    try {
+      final freshUrl = await _resolveStreamUrl(song, optimistic: false);
+      if (_isDisposed || _isPausedByUser || retryToken != _playOperationToken) {
+        return;
+      }
+
+      final source = _createAudioSource(freshUrl);
+      await _player.setAudioSource(source).timeout(const Duration(seconds: 10));
+      _hasHandledCompletion = false;
+      if ((_playbackSpeed - 1.0).abs() > 0.01) {
+        try {
+          await _player.setSpeed(_playbackSpeed);
+        } catch (_) {}
+      }
+
+      if (_isDisposed || _isPausedByUser || retryToken != _playOperationToken) {
+        try {
+          await _player.pause();
+        } catch (_) {}
+        return;
+      }
+
+      try {
+        final session = await AudioSession.instance;
+        await session.setActive(true);
+      } catch (_) {}
+
+      unawaited(_player.play().catchError((e) {
+        LogService.error('AudioPlayer stall-recovery play execution error: $e', tag: 'AudioPlayer');
+      }));
+
+      AudioCacheService.ensureHeadCached(song.id, freshUrl);
+      _triggerNextTrackPrefetch();
+      _updateNotification();
+    } catch (e) {
+      LogService.warning(
+        'Startup stall recovery failed cleanly for ${song.id}: $e',
+        tag: 'AudioPlayer',
+      );
+      _isPlaying = false;
+      _updateNotification();
+    } finally {
+      if (retryToken == _playOperationToken) {
+        _isLoading = false;
+        _emitStateChange();
+      }
+    }
+  }
+
   void init() {
+    if (_isDisposed) return;
+    _playerStateSub?.cancel();
+    _positionSub?.cancel();
+    _bufferedPositionSub?.cancel();
+    _durationSub?.cancel();
+    _noisySub?.cancel();
+
     unawaited(_initAudioSession());
     unawaited(setSkipSilence(DatabaseService.getSkipSilence()));
 
     // Persistent playback notification channel actions
+    _methodChannelRegistered = true;
     const MethodChannel('com.melody.music/playback').setMethodCallHandler((call) async {
+      if (_isDisposed) return;
       debugPrint('AudioService: onMethodCall: ${call.method}, args: ${call.arguments}');
       if (call.method == 'onNotificationAction') {
         final action = call.arguments as String?;
@@ -156,9 +380,18 @@ class MelodyAudioService {
       }
     });
 
-    _player.playerStateStream.listen((state) {
+    _playerStateSub = _player.playerStateStream.listen((state) {
+      if (_isDisposed) return;
       final wasPlaying = _isPlaying;
       _isPlaying = state.playing && state.processingState != ProcessingState.completed;
+
+      if (state.processingState == ProcessingState.buffering) {
+        _armStartupStallWatchdogIfNeeded(state.processingState);
+      } else if (state.processingState == ProcessingState.ready ||
+          state.processingState == ProcessingState.completed ||
+          state.processingState == ProcessingState.idle) {
+        _cancelStartupStallWatchdog();
+      }
 
       if (state.processingState == ProcessingState.ready && !_isLoading) {
         _hasHandledCompletion = false;
@@ -179,12 +412,18 @@ class MelodyAudioService {
           _flushListeningTime();
         }
         _position = _player.position;
+        _emitPositionChange(_position);
         _updateNotification();
-        _stateChangeController.add(null);
+        _emitStateChange();
       }
     });
 
-    _player.positionStream.listen((pos) {
+    _positionSub = _player.positionStream.listen((pos) {
+      if (_isDisposed) return;
+      if (pos > Duration.zero) {
+        _hasHadPlaybackProgress = true;
+        _cancelStartupStallWatchdog();
+      }
       if (!_isLoading) {
         if (_isPlaying) {
           _captureListeningProgress(pos, maxDeltaMs: 2500);
@@ -194,11 +433,26 @@ class MelodyAudioService {
         }
         _lastTrackedPosition = pos;
         _position = pos;
-        _positionChangeController.add(pos);
+        _emitPositionChange(pos);
+        _maybeTriggerProgressPrewarm(pos);
       }
     });
 
-    _player.durationStream.listen((dur) {
+    try {
+      _bufferedPositionSub = _player.bufferedPositionStream.listen((buffered) {
+        if (_isDisposed) return;
+        _setBufferedPosition(buffered);
+        if (buffered > Duration.zero) {
+          _hasHadPlaybackProgress = true;
+          _cancelStartupStallWatchdog();
+        }
+      });
+    } catch (_) {
+      // Test fakes extending Fake implements AudioPlayer may omit bufferedPositionStream.
+    }
+
+    _durationSub = _player.durationStream.listen((dur) {
+      if (_isDisposed) return;
       if (dur != null && dur > Duration.zero) {
         _duration = dur;
         _position = _player.position;
@@ -208,10 +462,10 @@ class MelodyAudioService {
           if (_currentIndex >= 0 && _currentIndex < _queue.length) {
             _queue[_currentIndex] = updatedSong;
           }
-          _songChangeController.add(updatedSong);
+          _emitSongChange(updatedSong);
         }
         _updateNotification();
-        _stateChangeController.add(null);
+        _emitStateChange();
       }
     });
   }
@@ -219,9 +473,14 @@ class MelodyAudioService {
   Future<void> _initAudioSession() async {
     try {
       final session = await AudioSession.instance;
+      if (_isDisposed) return;
       await session.configure(const AudioSessionConfiguration.music());
-      session.becomingNoisyEventStream.listen((_) {
-        pause();
+      if (_isDisposed) return;
+      _noisySub?.cancel();
+      _noisySub = session.becomingNoisyEventStream.listen((_) {
+        if (!_isDisposed) {
+          pause();
+        }
       });
     } catch (e) {
       debugPrint('AudioSession init warning: $e');
@@ -383,6 +642,11 @@ class MelodyAudioService {
     _lastTrackedPosition = Duration.zero;
     if (_currentIndex < 0 || _currentIndex >= _queue.length) return;
     final opToken = token ?? ++_playOperationToken;
+    _cancelStartupStallWatchdog();
+    _startupStallRetriedForCurrentTrack = false;
+    _hasHadPlaybackProgress = false;
+    _lastPrefetchedQueueTargetKey = null;
+    _lastProgressPrewarmKey = null;
     _isPausedByUser = false;
     _needsStreamRecovery = false;
     _recoveryAttempts = 0;
@@ -392,7 +656,7 @@ class MelodyAudioService {
     try {
       await _player.stop();
     } catch (_) {}
-    if (opToken != _playOperationToken || _isPausedByUser) return;
+    if (_isDisposed || opToken != _playOperationToken || _isPausedByUser) return;
 
     _currentSong = _queue[_currentIndex];
     _activeSessionSong = _currentSong;
@@ -405,14 +669,15 @@ class MelodyAudioService {
     // 2. Immediately reset position and initialize duration to current song metadata
     _position = Duration.zero;
     _duration = Duration(seconds: _currentSong!.duration);
+    _setBufferedPosition(Duration.zero);
 
     // Update notification immediately with new song info and duration
     _updateNotification();
 
     // 3. Immediately broadcast to UI so all sliders and timestamps reset instantly
-    _positionChangeController.add(Duration.zero);
-    _songChangeController.add(_currentSong);
-    _stateChangeController.add(null);
+    _emitPositionChange(Duration.zero);
+    _emitSongChange(_currentSong);
+    _emitStateChange();
 
     // Save to local history
     unawaited(DatabaseService.addToHistory(_currentSong!).catchError((e) {
@@ -457,14 +722,12 @@ class MelodyAudioService {
         _updateNotification();
       } else {
         // 1. Resolve audio stream with instant cache check & hybrid fast path
-        String streamUrl = await StreamResolverService.resolveAudioStreamUrl(
-          _currentSong!.id,
-          songTitle: _currentSong!.title,
-          artist: _currentSong!.artist,
+        String streamUrl = await _resolveStreamUrl(
+          _currentSong!,
           optimistic: true,
         );
 
-        if (opToken != _playOperationToken || _isPausedByUser) return;
+        if (_isDisposed || opToken != _playOperationToken || _isPausedByUser) return;
 
         // 2. Local Disk Cache & 5s Head Proxy mapping
         String playableUrl = AudioCacheService.getPlayableUrl(_currentSong!.id, streamUrl);
@@ -479,7 +742,7 @@ class MelodyAudioService {
             } catch (_) {}
           }
 
-          if (opToken != _playOperationToken || _isPausedByUser) {
+          if (_isDisposed || opToken != _playOperationToken || _isPausedByUser) {
             try {
               await _player.pause();
             } catch (_) {}
@@ -494,6 +757,9 @@ class MelodyAudioService {
           unawaited(_player.play().catchError((e) {
             LogService.error('AudioPlayer play execution error: $e', tag: 'AudioPlayer');
           }));
+          if (_player.processingState == ProcessingState.buffering) {
+            _armStartupStallWatchdogIfNeeded(ProcessingState.buffering);
+          }
         } catch (playError) {
           // Immediately cancel native ExoPlayer on timeout or error
           try {
@@ -502,7 +768,7 @@ class MelodyAudioService {
 
           _logPlayerException(playError, streamUrl);
 
-          if (opToken != _playOperationToken || _isPausedByUser) return;
+          if (_isDisposed || opToken != _playOperationToken || _isPausedByUser) return;
           LogService.warning(
             'Optimistic source preparation failed ($playError). Retrying with safe direct stream (skipping proxy)...',
             tag: 'AudioPlayer',
@@ -514,14 +780,12 @@ class MelodyAudioService {
           AudioCacheService.evict(_currentSong!.id);
 
           // Safe fallback retry with direct resolved stream (bypassing local proxy and companion proxy)
-          streamUrl = await StreamResolverService.resolveAudioStreamUrl(
-            _currentSong!.id,
-            songTitle: _currentSong!.title,
-            artist: _currentSong!.artist,
+          streamUrl = await _resolveStreamUrl(
+            _currentSong!,
             optimistic: false,
             skipCompanionProxy: true,
           );
-          if (opToken != _playOperationToken || _isPausedByUser) return;
+          if (_isDisposed || opToken != _playOperationToken || _isPausedByUser) return;
 
           final directFallbackSource = _createAudioSource(streamUrl);
 
@@ -533,7 +797,7 @@ class MelodyAudioService {
                 await _player.setSpeed(_playbackSpeed);
               } catch (_) {}
             }
-            if (opToken != _playOperationToken || _isPausedByUser) {
+            if (_isDisposed || opToken != _playOperationToken || _isPausedByUser) {
               try {
                 await _player.pause();
               } catch (_) {}
@@ -557,12 +821,12 @@ class MelodyAudioService {
             _logPlayerException(fallbackError, streamUrl);
             StreamResolverService.invalidateCache(_currentSong!.id);
 
-            if (opToken != _playOperationToken || _isPausedByUser) return;
+            if (_isDisposed || opToken != _playOperationToken || _isPausedByUser) return;
             rethrow;
           }
         }
 
-        if (opToken != _playOperationToken || _isPausedByUser) {
+        if (_isDisposed || opToken != _playOperationToken || _isPausedByUser) {
           try {
             await _player.pause();
           } catch (_) {}
@@ -586,7 +850,7 @@ class MelodyAudioService {
     } finally {
       if (opToken == _playOperationToken) {
         _isLoading = false;
-        _stateChangeController.add(null);
+        _emitStateChange();
       }
     }
   }
@@ -743,6 +1007,11 @@ class MelodyAudioService {
   /// Seeds a song/queue state synchronously for unit tests without invoking ExoPlayer.
   @visibleForTesting
   void seedQueueForTesting(List<Song> songs, {int currentIndex = 0}) {
+    _cancelStartupStallWatchdog();
+    _startupStallRetriedForCurrentTrack = false;
+    _hasHadPlaybackProgress = false;
+    _lastPrefetchedQueueTargetKey = null;
+    _lastProgressPrewarmKey = null;
     _queue
       ..clear()
       ..addAll(songs);
@@ -753,22 +1022,70 @@ class MelodyAudioService {
     if (_queue.isEmpty) {
       _currentIndex = -1;
       _currentSong = null;
+      _duration = Duration.zero;
     } else {
       _currentIndex = currentIndex.clamp(0, _queue.length - 1);
       _currentSong = _queue[_currentIndex];
+      _duration = Duration(seconds: _currentSong!.duration);
       _recordSessionPlayed(_currentSong!);
+    }
+    _position = Duration.zero;
+    _emitPositionChange(Duration.zero);
+    _setBufferedPosition(Duration.zero);
+  }
+
+  bool _isLocalTrack(Song song) {
+    final direct = song.localUri?.trim() ?? '';
+    if (direct.startsWith('content://') || direct.startsWith('file://')) {
+      return true;
+    }
+    return song.isLocal ||
+        song.hasLocalSource ||
+        _resolvePlayableLocalUri(song) != null;
+  }
+
+  void _maybeTriggerProgressPrewarm(Duration pos) {
+    if (_isDisposed || _isPausedByUser || _currentSong == null) return;
+    if (_currentIndex < 0 || _currentIndex + 1 >= _queue.length) return;
+    final effectiveDuration = _duration > Duration.zero
+        ? _duration
+        : Duration(seconds: _currentSong!.duration);
+    final passed15s = pos >= const Duration(seconds: 15);
+    final passed35Pct = effectiveDuration > Duration.zero &&
+        pos.inMilliseconds >= (effectiveDuration.inMilliseconds * 0.35).round();
+    if (passed15s || passed35Pct) {
+      _triggerNextTrackPrefetch(fromProgress: true);
     }
   }
 
-  void _triggerNextTrackPrefetch() {
-    if (_currentIndex + 1 < _queue.length) {
-      final nextTrack = _queue[_currentIndex + 1];
-      unawaited(_prefetchTrack(nextTrack));
+  void _triggerNextTrackPrefetch({bool fromProgress = false}) {
+    if (_isDisposed || _currentIndex < 0 || _currentIndex + 1 >= _queue.length) {
+      return;
     }
+    final nextTrack = _queue[_currentIndex + 1];
+    if (_isLocalTrack(nextTrack)) {
+      return;
+    }
+    final targetKey = '${_currentSong?.id ?? ""}->${nextTrack.id}';
+    if (fromProgress) {
+      if (_lastProgressPrewarmKey == targetKey) return;
+      _lastProgressPrewarmKey = targetKey;
+    } else {
+      if (_lastPrefetchedQueueTargetKey == targetKey) return;
+      _lastPrefetchedQueueTargetKey = targetKey;
+    }
+    unawaited(_prefetchTrack(nextTrack));
   }
 
   Future<void> _prefetchTrack(Song song) async {
-    if (_resolvePlayableLocalUri(song) != null) {
+    if (_isDisposed || _isLocalTrack(song)) {
+      return;
+    }
+    final override = prewarmHandlerOverride;
+    if (override != null) {
+      try {
+        await override(song);
+      } catch (_) {}
       return;
     }
     try {
@@ -778,6 +1095,7 @@ class MelodyAudioService {
         songTitle: song.title,
         artist: song.artist,
         optimistic: true,
+        isSpeculative: true,
       );
       // Pre-cache first 5-8 seconds (~128KB) to disk
       await AudioCacheService.prefetchHead(song.id, url);
@@ -899,6 +1217,7 @@ class MelodyAudioService {
   Future<void> pause() async {
     _captureListeningProgress(_player.position, maxDeltaMs: 5000);
     _flushListeningTime();
+    _cancelStartupStallWatchdog();
     _isPausedByUser = true;
     _playOperationToken++;
     _isLoading = false;
@@ -908,15 +1227,17 @@ class MelodyAudioService {
     } catch (_) {}
     _isPlaying = false;
     _position = _player.position;
+    _emitPositionChange(_position);
     LogService.recordBreadcrumb('Playback paused at $_position', category: 'playback');
     _updateNotification();
-    _stateChangeController.add(null);
+    _emitStateChange();
     unawaited(_saveCurrentSession());
   }
 
   Future<void> stop() async {
     _captureListeningProgress(_player.position, maxDeltaMs: 5000);
     _flushListeningTime(resetRemainder: true);
+    _cancelStartupStallWatchdog();
     _activeSessionSong = null;
     _activeSessionKey = null;
     _isPausedByUser = true;
@@ -931,9 +1252,11 @@ class MelodyAudioService {
     } catch (_) {}
     _isPlaying = false;
     _position = Duration.zero;
+    _setBufferedPosition(Duration.zero);
+    _emitPositionChange(Duration.zero);
     LogService.recordBreadcrumb('Playback stopped', category: 'playback');
     _updateNotification();
-    _stateChangeController.add(null);
+    _emitStateChange();
   }
 
   Future<void> togglePlayPause() async {
@@ -949,13 +1272,16 @@ class MelodyAudioService {
     _flushListeningTime();
     _lastTrackedPosition = position;
     _position = position;
+    if (position > Duration.zero) {
+      _hasHadPlaybackProgress = true;
+      _cancelStartupStallWatchdog();
+    }
     if (_duration <= Duration.zero || position < _duration - const Duration(seconds: 2)) {
       _hasHandledCompletion = false;
     }
     LogService.recordBreadcrumb('Playback seek to $position', category: 'playback');
     _updateNotification();
-    _positionChangeController.add(position);
-    _stateChangeController.add(null);
+    _emitPositionChange(position);
 
     try {
       await _player.seek(position);
@@ -1110,9 +1436,9 @@ class MelodyAudioService {
       _needsStreamRecovery = true;
       _hasHandledCompletion = false;
 
-      _positionChangeController.add(_position);
-      _songChangeController.add(_currentSong);
-      _stateChangeController.add(null);
+      _emitPositionChange(_position);
+      _emitSongChange(_currentSong);
+      _emitStateChange();
 
       _updateNotification();
       LogService.recordBreadcrumb(
@@ -1135,8 +1461,9 @@ class MelodyAudioService {
       _queue.add(current);
       _queue.addAll(rest);
       _currentIndex = 0;
+      _triggerNextTrackPrefetch();
     }
-    _stateChangeController.add(null);
+    _emitStateChange();
   }
 
   void cycleLoopMode() {
@@ -1278,10 +1605,29 @@ class MelodyAudioService {
 
   void dispose() {
     _isDisposed = true;
+    _cancelStartupStallWatchdog();
+    _playerStateSub?.cancel();
+    _positionSub?.cancel();
+    _bufferedPositionSub?.cancel();
+    _durationSub?.cancel();
+    _noisySub?.cancel();
+    _playerStateSub = null;
+    _positionSub = null;
+    _bufferedPositionSub = null;
+    _durationSub = null;
+    _noisySub = null;
+    if (_methodChannelRegistered) {
+      _methodChannelRegistered = false;
+      try {
+        const MethodChannel('com.melody.music/playback').setMethodCallHandler(null);
+      } catch (_) {}
+    }
     _flushListeningTime(resetRemainder: true);
     try {
       const MethodChannel('com.melody.music/playback').invokeMethod('hideNotification');
     } catch (_) {}
+    _positionNotifier.dispose();
+    _bufferedPositionNotifier.dispose();
     _player.dispose();
     StreamResolverService.dispose();
     _songChangeController.close();

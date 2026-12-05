@@ -629,6 +629,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 context,
                 isDismissible: true,
                 onSaved: (_) {
+                  if (!mounted) return;
                   if (_feedRequestToken == tokenBefore) {
                     setState(() => _isLoading = true);
                     _loadFeed(_activeMood, true);
