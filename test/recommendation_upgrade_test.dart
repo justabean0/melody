@@ -1251,6 +1251,95 @@ void main() {
       expect(prewarmedIds, contains('fresh_b1'));
     });
 
+    test('early skip (<20s) preserves unplayed Autoplay tracks and _autoplayQueuedIds on TimeoutException or empty re-seed, and queue jumps keep badges', () async {
+      final tempFile = File('${Directory.systemTemp.path}/melody_skip_timeout.m4a');
+      await tempFile.writeAsBytes(const [0, 1, 2, 3]);
+      addTearDown(() async {
+        if (await tempFile.exists()) await tempFile.delete();
+      });
+
+      final fakePlayer = _FakePlayer();
+      final audio = MelodyAudioService.forTesting(player: fakePlayer);
+      audio.init();
+      addTearDown(() async {
+        audio.dispose();
+        await fakePlayer.closeStreams();
+      });
+
+      final s0 = Song(id: 'to_s0', title: 'Anchor', artist: 'Artist 0', duration: 200, thumbnailUrl: '', localUri: tempFile.path);
+      final a1 = Song(id: 'to_a1', title: 'Auto 1', artist: 'Artist 1', duration: 200, thumbnailUrl: '', localUri: tempFile.path);
+      final a2 = Song(id: 'to_a2', title: 'Auto 2', artist: 'Artist 2', duration: 200, thumbnailUrl: '', localUri: tempFile.path);
+      final a3 = Song(id: 'to_a3', title: 'Auto 3', artist: 'Artist 3', duration: 200, thumbnailUrl: '', localUri: tempFile.path);
+      final q1 = Song(id: 'to_q1', title: 'User Queued', artist: 'Artist Q', duration: 200, thumbnailUrl: '', localUri: tempFile.path);
+
+      // Case 1: Only Autoplay tracks ahead; re-seed throws TimeoutException
+      bool shouldThrowTimeout = true;
+      audio.sessionAutoplayFetcherOverride = (
+        seed, {
+        sessionSeeds = const [],
+        recentArtists = const [],
+        excludeIds = const {},
+        excludeNormalizedKeys = const {},
+      }) async {
+        if (shouldThrowTimeout) {
+          throw TimeoutException('Simulated WatchNext timeout');
+        }
+        return const [];
+      };
+
+      audio.seedQueueForTesting(
+        [s0, a1, a2, a3],
+        currentIndex: 1,
+        autoplayQueuedIds: const {'to_a2', 'to_a3'},
+        lastCompletedTrack: s0,
+        currentTrackWasAutoplay: true,
+        sessionNonSkippedTracks: [s0, a1],
+      );
+
+      fakePlayer.emitPosition(const Duration(seconds: 5));
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await audio.playNext();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      // Playback advances to to_a2, and remaining unplayed Autoplay track to_a3 stays queued with badge intact
+      expect(audio.currentSong?.id, equals('to_a2'));
+      expect(audio.queue.skip(audio.currentIndex + 1).map((s) => s.id), equals(['to_a3']));
+      expect(audio.autoplayQueuedIdsForTesting, equals({'to_a3'}));
+      expect(audio.isAutoplayQueued('to_a3'), isTrue);
+
+      // Case 2: User-queued + Autoplay tracks ahead; re-seed returns empty []
+      shouldThrowTimeout = false;
+      audio.seedQueueForTesting(
+        [s0, a1, q1, a2, a3],
+        currentIndex: 1,
+        autoplayQueuedIds: const {'to_a2', 'to_a3'},
+        userQueuedIds: const {'to_q1'},
+        lastCompletedTrack: s0,
+        currentTrackWasAutoplay: true,
+        sessionNonSkippedTracks: [s0, a1],
+      );
+
+      fakePlayer.emitPosition(const Duration(seconds: 4));
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await audio.playNext();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(audio.currentSong?.id, equals('to_q1'));
+      expect(audio.queue.skip(audio.currentIndex + 1).map((s) => s.id), equals(['to_a2', 'to_a3']));
+      expect(audio.autoplayQueuedIdsForTesting, equals({'to_a2', 'to_a3'}));
+
+      // Case 3: Jumping to an Autoplay track via playSong(contextQueue: audio.queue) preserves remaining Autoplay badges
+      audio.seedQueueForTesting(
+        [s0, a1, a2, a3],
+        currentIndex: 0,
+        autoplayQueuedIds: const {'to_a1', 'to_a2', 'to_a3'},
+        lastCompletedTrack: s0,
+      );
+      await audio.playSong(a1, contextQueue: audio.queue, startIndex: 1);
+      expect(audio.currentSong?.id, equals('to_a1'));
+      expect(audio.autoplayQueuedIdsForTesting, equals({'to_a2', 'to_a3'}));
+    });
+
     test('proactively replenishes autoplay to 3-5 tracks ahead when remaining <= 2', () async {
       final tempFile = File('${Directory.systemTemp.path}/melody_replenish.m4a');
       await tempFile.writeAsBytes(const [0, 1, 2, 3]);

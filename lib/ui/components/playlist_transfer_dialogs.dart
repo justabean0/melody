@@ -35,6 +35,7 @@ class PlaylistTransferUi {
     final transfer = transferService ?? PlaylistTransferService();
     final importer =
         importService ?? PlaylistImportService(transferService: transfer);
+    final rootNavigator = Navigator.of(context, rootNavigator: true);
     final colorScheme = Theme.of(context).colorScheme;
     final isHighContrast = _isHighContrast(context);
 
@@ -91,7 +92,7 @@ class PlaylistTransferUi {
                   icon: Icons.link_rounded,
                   title: 'Import from YouTube / YT Music URL',
                   subtitle:
-                      'Paste a youtube.com/playlist?list=... or music.youtube.com/playlist?list=... link',
+                      'Paste a youtube.com, music.youtube.com, or youtu.be link with list=...',
                   isHighContrast: isHighContrast,
                   onTap: () =>
                       Navigator.pop(sheetCtx, _ImportEntryChoice.youtubeUrl),
@@ -103,17 +104,35 @@ class PlaylistTransferUi {
       },
     );
 
-    if (!context.mounted || choice == null) return;
+    if (choice == null) return;
+    if (context.mounted) {
+      if (choice == _ImportEntryChoice.file) {
+        await _runFileImportFlow(
+          context,
+          transferService: transfer,
+          importService: importer,
+        );
+      } else {
+        await _runYouTubeUrlImportFlow(
+          context,
+          importService: importer,
+        );
+      }
+      return;
+    }
 
+    if (!rootNavigator.mounted) return;
+    final navContext = rootNavigator.context;
+    if (!navContext.mounted) return;
     if (choice == _ImportEntryChoice.file) {
       await _runFileImportFlow(
-        context,
+        navContext,
         transferService: transfer,
         importService: importer,
       );
     } else {
       await _runYouTubeUrlImportFlow(
-        context,
+        navContext,
         importService: importer,
       );
     }
@@ -289,25 +308,50 @@ class PlaylistTransferUi {
     BuildContext context, {
     required PlaylistImportService importService,
   }) async {
+    final rootNavigator = Navigator.of(context, rootNavigator: true);
     final enteredUrl = await showDialog<String>(
       context: context,
       builder: (_) => const _YouTubePlaylistUrlDialog(),
     );
-    if (!context.mounted || enteredUrl == null || enteredUrl.trim().isEmpty) {
+    if (enteredUrl == null || enteredUrl.trim().isEmpty) {
       return;
     }
 
+    if (context.mounted) {
+      await _performYouTubeUrlImport(
+        context,
+        enteredUrl: enteredUrl,
+        importService: importService,
+      );
+      return;
+    }
+
+    if (!rootNavigator.mounted) return;
+    final navContext = rootNavigator.context;
+    if (!navContext.mounted) return;
+    await _performYouTubeUrlImport(
+      navContext,
+      enteredUrl: enteredUrl,
+      importService: importService,
+    );
+  }
+
+  static Future<void> _performYouTubeUrlImport(
+    BuildContext hostContext, {
+    required String enteredUrl,
+    required PlaylistImportService importService,
+  }) async {
+    if (!hostContext.mounted) return;
     final result = await _executeWithProgressDialog(
-      context,
+      hostContext,
       operation: (onProgress, token) => importService.importFromYouTubeUrl(
         enteredUrl,
         onProgress: onProgress,
         cancellationToken: token,
       ),
     );
-
-    if (!context.mounted || result == null) return;
-    await _handleImportCompletion(context, result);
+    if (!hostContext.mounted || result == null) return;
+    await _handleImportCompletion(hostContext, result);
   }
 
   static Future<ImportResult?> _executeWithProgressDialog(
@@ -586,10 +630,17 @@ class _YouTubePlaylistUrlDialogState extends State<_YouTubePlaylistUrlDialog> {
 
   void _submit() {
     final raw = _controller.text.trim();
+    if (raw.isEmpty) {
+      setState(() {
+        _errorText =
+            'Paste a YouTube or YouTube Music playlist URL containing list=...';
+      });
+      return;
+    }
     if (PlaylistImportService.extractYouTubePlaylistId(raw) == null) {
       setState(() {
         _errorText =
-            'Enter a youtube.com/playlist?list=... or music.youtube.com/playlist?list=... link';
+            'No valid list= playlist ID found. Use a youtube.com, music.youtube.com, or youtu.be playlist link.';
       });
       return;
     }
@@ -600,53 +651,53 @@ class _YouTubePlaylistUrlDialogState extends State<_YouTubePlaylistUrlDialog> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final hasInput = _controller.text.trim().isNotEmpty;
 
     return AlertDialog(
       key: const Key('youtube_playlist_url_dialog'),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
       title: const Text('Import YouTube Playlist'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            'Paste a public or unlisted YouTube or YouTube Music playlist URL.',
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: colorScheme.onSurfaceVariant,
-            ),
-          ),
-          const SizedBox(height: 14),
-          TextField(
-            key: const Key('youtube_playlist_url_field'),
-            controller: _controller,
-            autofocus: true,
-            keyboardType: TextInputType.url,
-            textInputAction: TextInputAction.done,
-            maxLines: 2,
-            minLines: 1,
-            decoration: InputDecoration(
-              border: const OutlineInputBorder(),
-              hintText: 'https://music.youtube.com/playlist?list=...',
-              errorText: _errorText,
-              errorMaxLines: 2,
-              suffixIcon: IconButton(
-                tooltip: 'Paste URL',
-                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-                onPressed: _pasteFromClipboard,
-                icon: const Icon(Icons.content_paste_rounded),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Paste a public or unlisted YouTube or YouTube Music playlist URL.',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colorScheme.onSurfaceVariant,
               ),
             ),
-            onChanged: (_) {
-              if (_errorText != null) {
-                setState(() => _errorText = null);
-              } else {
-                setState(() {});
-              }
-            },
-            onSubmitted: (_) => _submit(),
-          ),
-        ],
+            const SizedBox(height: 14),
+            TextField(
+              key: const Key('youtube_playlist_url_field'),
+              controller: _controller,
+              autofocus: true,
+              keyboardType: TextInputType.url,
+              textInputAction: TextInputAction.done,
+              maxLines: 2,
+              minLines: 1,
+              decoration: InputDecoration(
+                border: const OutlineInputBorder(),
+                hintText: 'https://music.youtube.com/playlist?list=...',
+                errorText: _errorText,
+                errorMaxLines: 2,
+                suffixIcon: IconButton(
+                  tooltip: 'Paste URL',
+                  constraints:
+                      const BoxConstraints(minWidth: 48, minHeight: 48),
+                  onPressed: _pasteFromClipboard,
+                  icon: const Icon(Icons.content_paste_rounded),
+                ),
+              ),
+              onChanged: (_) {
+                if (_errorText != null) {
+                  setState(() => _errorText = null);
+                }
+              },
+              onSubmitted: (_) => _submit(),
+            ),
+          ],
+        ),
       ),
       actions: [
         TextButton(
@@ -657,7 +708,7 @@ class _YouTubePlaylistUrlDialogState extends State<_YouTubePlaylistUrlDialog> {
         FilledButton(
           key: const Key('youtube_playlist_import_submit'),
           style: FilledButton.styleFrom(minimumSize: const Size(72, 48)),
-          onPressed: hasInput ? _submit : null,
+          onPressed: _submit,
           child: const Text('Import'),
         ),
       ],

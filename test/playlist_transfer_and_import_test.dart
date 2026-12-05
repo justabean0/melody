@@ -957,6 +957,45 @@ PlaylistName,MediaId,Title,Artists,Duration,ThumbnailUrl
         throwsA(isA<PlaylistImportException>()),
       );
     });
+
+    test('extractYouTubePlaylistId handles youtube.com, music.youtube.com, and youtu.be URLs cleanly', () {
+      expect(
+        PlaylistImportService.extractYouTubePlaylistId(
+          'https://www.youtube.com/playlist?list=PLweb12345',
+        ),
+        equals('PLweb12345'),
+      );
+      expect(
+        PlaylistImportService.extractYouTubePlaylistId(
+          'https://music.youtube.com/playlist?list=PLmusic67890',
+        ),
+        equals('PLmusic67890'),
+      );
+      expect(
+        PlaylistImportService.extractYouTubePlaylistId(
+          'https://youtu.be/dQw4w9WgXcQ?list=PLshort999',
+        ),
+        equals('PLshort999'),
+      );
+      expect(
+        PlaylistImportService.extractYouTubePlaylistId(
+          'youtu.be/dQw4w9WgXcQ?list=PLnoscheme',
+        ),
+        equals('PLnoscheme'),
+      );
+      expect(
+        PlaylistImportService.extractYouTubePlaylistId(
+          'https://youtube.com/watch?v=dQw4w9WgXcQ',
+        ),
+        isNull,
+      );
+      expect(
+        PlaylistImportService.extractYouTubePlaylistId(
+          'https://youtube.com/playlist?list=',
+        ),
+        isNull,
+      );
+    });
   });
 
   group('Material 3 UI Integration (Settings, Library, LikedSongs)', () {
@@ -1157,6 +1196,96 @@ PlaylistName,MediaId,Title,Artists,Duration,ThumbnailUrl
         await tester.tap(find.byKey(const Key('playlist_sheet_export_button')));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('export_playlist_sheet')), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'YouTube Playlist URL dialog validates missing list= inline and invokes PlaylistImportService after Navigator.pop',
+      (tester) async {
+        final fetchedIds = <String>[];
+        final fakeImporter = PlaylistImportService(
+          tempDirectory: tempRoot,
+          playlistFetcher: (playlistId) async {
+            fetchedIds.add(playlistId);
+            return PlaylistBrowseResult(
+              browseId: 'VL$playlistId',
+              playlistId: playlistId,
+              title: 'Shortlink Mix',
+              thumbnailUrl: '',
+              songCount: 1,
+              songs: const [
+                Song(
+                  id: 'dQw4w9WgXcQ',
+                  title: 'Shortlink Track',
+                  artist: 'Artist S',
+                  duration: 210,
+                  thumbnailUrl: '',
+                ),
+              ],
+            );
+          },
+        );
+
+        final library = LibraryProvider();
+        await tester.pumpWidget(
+          wrapApp(
+            tester: tester,
+            child: const LibraryScreen(),
+            libraryProvider: library,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        PlaylistTransferUi.showImportPlaylistsSheet(
+          tester.element(find.byType(LibraryScreen)),
+          importService: fakeImporter,
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('import_from_url_tile')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('youtube_playlist_url_dialog')), findsOneWidget);
+
+        // Tapping Import with empty text shows inline validation without dismissing
+        await tester.tap(find.byKey(const Key('youtube_playlist_import_submit')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('youtube_playlist_url_dialog')), findsOneWidget);
+        expect(
+          find.textContaining('list='),
+          findsWidgets,
+        );
+        expect(fetchedIds, isEmpty);
+
+        // Entering a URL without list= shows inline validation and does not invoke import
+        await tester.enterText(
+          find.byKey(const Key('youtube_playlist_url_field')),
+          'https://youtube.com/watch?v=dQw4w9WgXcQ',
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('youtube_playlist_import_submit')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('youtube_playlist_url_dialog')), findsOneWidget);
+        expect(
+          find.textContaining('No valid list= playlist ID found'),
+          findsOneWidget,
+        );
+        expect(fetchedIds, isEmpty);
+
+        // Entering a valid youtu.be playlist URL pops the dialog and invokes PlaylistImportService
+        await tester.enterText(
+          find.byKey(const Key('youtube_playlist_url_field')),
+          'https://youtu.be/dQw4w9WgXcQ?list=PLyoutuBe12345',
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('youtube_playlist_import_submit')));
+        await tester.pumpAndSettle();
+
+        expect(fetchedIds, equals(['PLyoutuBe12345']));
+        expect(find.byKey(const Key('import_summary_dialog')), findsOneWidget);
+        expect(find.text('Import Complete'), findsOneWidget);
+        await tester.tap(find.byKey(const Key('import_summary_done_button')));
+        await tester.pumpAndSettle();
+        expect(DatabaseService.getPlaylists().any((p) => p.title == 'Shortlink Mix'), isTrue);
       },
     );
   });

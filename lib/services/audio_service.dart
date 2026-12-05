@@ -114,6 +114,10 @@ class MelodyAudioService {
   List<Song> get sessionNonSkippedTracksForTesting =>
       List.unmodifiable(_sessionNonSkippedTracks);
 
+  @visibleForTesting
+  Set<String> get autoplayQueuedIdsForTesting =>
+      Set.unmodifiable(_autoplayQueuedIds);
+
   /// Returns true if [songId] was explicitly queued by the user.
   bool isUserQueued(String songId) => _userQueuedIds.contains(songId);
 
@@ -590,26 +594,65 @@ class MelodyAudioService {
     }
   }
 
+  bool _matchesActiveQueue(List<Song> candidate) {
+    if (identical(candidate, _queue)) return true;
+    if (candidate.length != _queue.length) return false;
+    for (int i = 0; i < candidate.length; i++) {
+      if (candidate[i].id != _queue[i].id) return false;
+    }
+    return true;
+  }
+
+  void _pruneQueueTagSetsFrom(int fromIndex) {
+    final activeIds = fromIndex >= 0 && fromIndex < _queue.length
+        ? _queue.skip(fromIndex).map((s) => s.id).toSet()
+        : const <String>{};
+    _userQueuedIds.removeWhere((id) => !activeIds.contains(id));
+    _autoplayQueuedIds.removeWhere((id) => !activeIds.contains(id));
+  }
+
   Future<void> playSong(Song song, {List<Song>? contextQueue, int? startIndex}) async {
     _finalizeOutgoingTrackTelemetry();
     AntiBotService.recordPlay(videoId: song.id);
     _isPausedByUser = false;
     _needsStreamRecovery = false;
     _recoveryAttempts = 0;
-    _userQueuedIds.clear();
-    _autoplayQueuedIds.clear();
     _autoplayClearedByUser = false;
 
     if (contextQueue != null && contextQueue.isNotEmpty) {
-      _queue.clear();
-      _queue.addAll(contextQueue);
-      _currentIndex = startIndex ?? _queue.indexWhere((s) => s.id == song.id);
-      if (_currentIndex == -1) {
-        _queue.insert(0, song);
-        _currentIndex = 0;
+      if (_matchesActiveQueue(contextQueue)) {
+        final targetIndex = (startIndex != null &&
+                startIndex >= 0 &&
+                startIndex < _queue.length &&
+                _queue[startIndex].id == song.id)
+            ? startIndex
+            : _queue.indexWhere((s) => s.id == song.id);
+        if (targetIndex != -1) {
+          _currentIndex = targetIndex;
+          _pruneQueueTagSetsFrom(targetIndex);
+        } else {
+          _userQueuedIds.clear();
+          _autoplayQueuedIds.clear();
+          _queue.clear();
+          _queue.addAll(contextQueue);
+          _queue.insert(0, song);
+          _currentIndex = 0;
+        }
+      } else {
+        _userQueuedIds.clear();
+        _autoplayQueuedIds.clear();
+        _queue.clear();
+        _queue.addAll(contextQueue);
+        _currentIndex = startIndex ?? _queue.indexWhere((s) => s.id == song.id);
+        if (_currentIndex == -1) {
+          _queue.insert(0, song);
+          _currentIndex = 0;
+        }
       }
     } else {
       // Single song played by user: start fresh with this song as the active track
+      _userQueuedIds.clear();
+      _autoplayQueuedIds.clear();
       _queue.clear();
       _queue.add(song);
       _currentIndex = 0;
@@ -1435,6 +1478,7 @@ class MelodyAudioService {
   bool get hasPrev => _currentIndex > 0;
 
   Future<void> _handleEarlyAutoplaySkip(Song skippedTrack) async {
+    final droppedAutoplayTracks = <Song>[];
     final droppedAutoplayIds = <String>{};
     if (_currentIndex >= 0 && _currentIndex + 1 < _queue.length) {
       final keptUpcoming = <Song>[];
@@ -1444,6 +1488,7 @@ class MelodyAudioService {
             !_userQueuedIds.contains(item.id)) {
           _autoplayQueuedIds.remove(item.id);
           droppedAutoplayIds.add(item.id);
+          droppedAutoplayTracks.add(item);
         } else {
           keptUpcoming.add(item);
         }
@@ -1460,26 +1505,60 @@ class MelodyAudioService {
             ? _sessionNonSkippedTracks.last
             : skippedTrack);
 
+    void restoreUnplayedAutoplayFallback() {
+      if (_isDisposed || _autoplayClearedByUser || droppedAutoplayTracks.isEmpty) {
+        return;
+      }
+      final existingIds = _queue.map((s) => s.id).toSet();
+      bool restoredAny = false;
+      for (final track in droppedAutoplayTracks) {
+        if (track.id == skippedTrack.id ||
+            track.id == _currentSong?.id ||
+            _userQueuedIds.contains(track.id)) {
+          continue;
+        }
+        if (existingIds.add(track.id)) {
+          _queue.add(track);
+          _autoplayQueuedIds.add(track.id);
+          restoredAny = true;
+        }
+      }
+      _pruneQueueTagSetsFrom(_currentIndex + 1);
+      if (restoredAny) {
+        _triggerNextTrackPrefetch();
+        unawaited(_saveCurrentSession());
+        _emitStateChange();
+      }
+    }
+
     if (hasNext) {
       _currentIndex++;
       _suppressAutoplayScheduleOnce = true;
       await _playCurrent();
       _suppressAutoplayScheduleOnce = false;
+      final opToken = _playOperationToken;
       if (!_isDisposed && !_isPausedByUser) {
-        await _prefetchAutoplayRecommendations(
+        final appended = await _prefetchAutoplayRecommendations(
           reseedTrack,
-          _playOperationToken,
+          opToken,
           forceWhenEmpty: true,
           extraExcludeIds: droppedAutoplayIds,
           bypassInflight: true,
         );
-        _triggerNextTrackPrefetch();
+        if (appended.isEmpty &&
+            !_isDisposed &&
+            !_isPausedByUser &&
+            opToken == _playOperationToken) {
+          restoreUnplayedAutoplayFallback();
+        } else {
+          _triggerNextTrackPrefetch();
+        }
       }
       return;
     }
 
     final opToken = _playOperationToken;
-    await _prefetchAutoplayRecommendations(
+    final appended = await _prefetchAutoplayRecommendations(
       reseedTrack,
       opToken,
       forceWhenEmpty: true,
@@ -1487,6 +1566,9 @@ class MelodyAudioService {
       bypassInflight: true,
     );
     if (_isDisposed || opToken != _playOperationToken) return;
+    if (appended.isEmpty) {
+      restoreUnplayedAutoplayFallback();
+    }
     if (hasNext) {
       _currentIndex++;
       _suppressAutoplayScheduleOnce = true;

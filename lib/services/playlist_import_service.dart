@@ -1840,7 +1840,9 @@ class PlaylistImportService {
     final isYouTubeHost = host == 'youtube.com' ||
         host == 'www.youtube.com' ||
         host == 'm.youtube.com' ||
-        host == 'music.youtube.com';
+        host == 'music.youtube.com' ||
+        host == 'youtu.be' ||
+        host == 'www.youtu.be';
     if (!isYouTubeHost) return null;
 
     final listId = uri.queryParameters['list']?.trim();
@@ -1858,7 +1860,7 @@ class PlaylistImportService {
     final playlistId = extractYouTubePlaylistId(rawUrl);
     if (playlistId == null) {
       throw const PlaylistImportException(
-        'Enter a valid youtube.com/playlist?list=... or music.youtube.com/playlist?list=... URL.',
+        'Enter a valid youtube.com, music.youtube.com, or youtu.be URL with a list= playlist ID.',
       );
     }
 
