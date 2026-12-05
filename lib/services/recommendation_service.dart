@@ -1,4 +1,5 @@
 import 'dart:collection';
+import 'dart:math' as math;
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import '../models/browse_result.dart';
@@ -30,6 +31,16 @@ class UserTasteProfile {
   final List<String> topArtists;
   final Set<String> listenedSongIds;
   final bool hasHistory;
+  final Map<String, double> trackAffinities;
+  final Map<String, double> artistAffinities;
+  final Map<String, String> artistDisplayNames;
+  final Map<String, double> weightedGenreScores;
+  final List<Song> topSeedSongs;
+  final List<Song> forgottenFavoriteSongs;
+  final Set<String> skippedSongIds;
+  final Map<String, DateTime> lastPlayedAt;
+  final Map<String, DateTime> lastSkippedAt;
+  final Set<String> earnedSongIds;
 
   const UserTasteProfile({
     required this.genreWeights,
@@ -37,6 +48,16 @@ class UserTasteProfile {
     required this.topArtists,
     required this.listenedSongIds,
     required this.hasHistory,
+    this.trackAffinities = const {},
+    this.artistAffinities = const {},
+    this.artistDisplayNames = const {},
+    this.weightedGenreScores = const {},
+    this.topSeedSongs = const [],
+    this.forgottenFavoriteSongs = const [],
+    this.skippedSongIds = const {},
+    this.lastPlayedAt = const {},
+    this.lastSkippedAt = const {},
+    this.earnedSongIds = const {},
   });
 
   String get dominantGenre => topGenres.isNotEmpty ? topGenres.first : 'Pop';
@@ -45,20 +66,35 @@ class UserTasteProfile {
 class RecommendationService {
   static const int maxMoodGenreCacheEntries = 16;
   static const int maxFeaturedBrowseCacheEntries = 16;
+  static const int maxRelatedTracksCacheEntries = 24;
+  static const int maxPersonalizedShelvesCacheEntries = 16;
   static const Duration _moodGenreCacheTtl = Duration(minutes: 30);
   static const Duration _browseCacheTtl = Duration(minutes: 10);
+  static const Duration _relatedTracksCacheTtl = Duration(minutes: 10);
+  static const Duration _shelvesCacheTtl = Duration(minutes: 10);
 
   static final LinkedHashMap<String, ({List<MoodGenreItem> items, DateTime cachedAt})>
       _moodGenreCache = LinkedHashMap();
   static final LinkedHashMap<String, List<BrowseMediaItem>> _featuredBrowseCache =
       LinkedHashMap();
   static final Map<String, DateTime> _featuredBrowseCacheTime = {};
+  static final LinkedHashMap<String, ({List<Song> songs, DateTime cachedAt})>
+      _relatedTracksCache = LinkedHashMap();
+  static final LinkedHashMap<String, ({List<PersonalizedShelf> shelves, DateTime cachedAt})>
+      _personalizedShelvesCache = LinkedHashMap();
 
   @visibleForTesting
   static int get moodGenreCacheLength => _moodGenreCache.length;
 
   @visibleForTesting
   static int get featuredBrowseCacheLength => _featuredBrowseCache.length;
+
+  @visibleForTesting
+  static int get relatedTracksCacheLength => _relatedTracksCache.length;
+
+  @visibleForTesting
+  static int get personalizedShelvesCacheLength =>
+      _personalizedShelvesCache.length;
 
   static const List<String> _englishExcludedHubTerms = [
     'indian',
@@ -163,19 +199,33 @@ class RecommendationService {
     return false;
   }
 
-  /// Normalizes a track title for version deduplication (strips live/acoustic/remix/video tags).
+  static final RegExp _versionMarkerRegex = RegExp(
+    r'(?:\(|\[|[-–|]\s*|\s+)(?:official\b|lyric\b|audio\b|video\b|live\b|acoustic\b|remix\b|slowed\b|reverb\b|sped\s*up\b|nightcore\b|8d\b|lofi\b|lo-fi\b|instrumental\b|cover\b|version\b|radio\s*edit\b)',
+    caseSensitive: false,
+  );
+
+  static bool _hasVersionMarker(String title) =>
+      _versionMarkerRegex.hasMatch(title);
+
+  /// Normalizes a track title for version deduplication (strips live/acoustic/remix/slowed/reverb/video tags).
   static String normalizeTrackKey(String title) {
     var normalized = title.toLowerCase();
     normalized = normalized.replaceAll(RegExp(r'\([^)]*\)'), ' ');
     normalized = normalized.replaceAll(RegExp(r'\[[^\]]*\]'), ' ');
     normalized = normalized.replaceAll(
       RegExp(
-        r'\s*[-–|]\s*(?:official\b|lyric\b|audio\b|video\b|live\b|acoustic\b|remix\b|slowed\b|reverb\b|sped up\b|instrumental\b|cover\b|version\b|radio edit\b).*$',
+        r'\s*[-–|]\s*(?:official\b|lyric\b|audio\b|video\b|live\b|acoustic\b|remix\b|slowed\b|reverb\b|sped\s*up\b|nightcore\b|8d\b|lofi\b|lo-fi\b|instrumental\b|cover\b|version\b|radio\s*edit\b).*$',
       ),
       ' ',
     );
     normalized = normalized.replaceAll(RegExp(r'[^\p{L}\p{N}\s]', unicode: true), ' ');
     normalized = normalized.replaceAll(RegExp(r'\s+'), ' ').trim();
+    normalized = normalized.replaceAll(
+      RegExp(
+        r'\s+(?:(?:slowed(?:\s*(?:and|n)?\s*reverb)?|reverb|remix|acoustic|sped\s*up|nightcore|8d(?:\s*audio)?|lofi(?:\s*version)?|lo\s*fi(?:\s*version)?|live(?:\s*version|\s*session)?|instrumental|radio\s*edit)(?:\s+(?:version|mix|edit|audio))*)$',
+      ),
+      '',
+    ).trim();
     return normalized;
   }
 
@@ -267,6 +317,8 @@ class RecommendationService {
     _moodGenreCache.clear();
     _featuredBrowseCache.clear();
     _featuredBrowseCacheTime.clear();
+    _relatedTracksCache.clear();
+    _personalizedShelvesCache.clear();
   }
 
   /// Maps supported languages to country/language codes and target genre/hub keywords
@@ -523,22 +575,38 @@ class RecommendationService {
     return 'Pop';
   }
 
-  /// Builds a taste profile by analyzing user listening history and liked songs.
-  /// Excludes podcast episodes so music genre/artist weights reflect musical taste.
-  static UserTasteProfile getUserTasteProfile() {
-    final history = DatabaseService.getHistory().where((s) => !s.isPodcast).toList();
-    final liked = DatabaseService.getLikedSongs().where((s) => !s.isPodcast).toList();
+  /// Exponential recency decay using a 14-day half-life (`0.5^(ageDays / 14)`).
+  @visibleForTesting
+  static double recencyDecay(
+    DateTime eventTime,
+    DateTime now, {
+    double halfLifeDays = 14.0,
+  }) {
+    final ageHours = now.difference(eventTime).inMinutes / 60.0;
+    if (ageHours <= 0) return 1.0;
+    final ageDays = ageHours / 24.0;
+    return math.pow(0.5, ageDays / halfLifeDays).toDouble();
+  }
 
-    final seenIds = <String>{};
-    final allListened = <Song>[];
-    for (final s in [...history, ...liked]) {
-      if (seenIds.add(s.id)) {
-        allListened.add(s);
-      }
-    }
-    final listenedIds = allListened.map((s) => s.id).toSet();
+  /// Builds a weighted taste profile combining explicit likes (`+5.0`), completed plays
+  /// (`>= 80%`, `+3.0`), repeat plays (`+1.5` per replay), manual search selections (`+2.0`),
+  /// and early-skip penalties (`< 25%` or `< 20s`, `-2.5` + seed cooldown) with 14-day decay.
+  static UserTasteProfile getUserTasteProfile({DateTime? now}) {
+    return computeTasteProfile(now: now);
+  }
 
-    if (allListened.isEmpty) {
+  static UserTasteProfile computeTasteProfile({DateTime? now}) {
+    final refNow = now ?? DateTime.now();
+    final history =
+        DatabaseService.getHistory().where((s) => !s.isPodcast).toList();
+    final liked =
+        DatabaseService.getLikedSongs().where((s) => !s.isPodcast).toList();
+    final likedTimestamps = DatabaseService.getLikedTimestamps();
+    final signals = DatabaseService.getTasteSignals(limit: 400)
+        .where((s) => !s.isPodcast)
+        .toList();
+
+    if (history.isEmpty && liked.isEmpty && signals.isEmpty) {
       return const UserTasteProfile(
         genreWeights: {},
         topGenres: [],
@@ -548,33 +616,262 @@ class RecommendationService {
       );
     }
 
-    final genreCounts = <String, int>{};
-    final artistCounts = <String, int>{};
+    final songById = <String, Song>{};
+    for (final s in liked) {
+      songById.putIfAbsent(s.id, () => s);
+    }
+    for (final s in history) {
+      songById.putIfAbsent(s.id, () => s);
+    }
+    for (final sig in signals) {
+      songById.putIfAbsent(sig.songId, sig.toSong);
+    }
 
-    for (int i = 0; i < allListened.length; i++) {
-      final song = allListened[i];
-      final recencyWeight = i < 5 ? 3 : (i < 15 ? 2 : 1);
-
-      final genre = inferGenre(song);
-      genreCounts[genre] = (genreCounts[genre] ?? 0) + recencyWeight;
-
-      final cleanArtist = InnerTubeService.cleanArtistText(song.artist);
-      if (cleanArtist.isNotEmpty && cleanArtist.toLowerCase() != 'unknown') {
-        artistCounts[cleanArtist] = (artistCounts[cleanArtist] ?? 0) + recencyWeight;
+    final likedIds = liked.map((s) => s.id).toSet();
+    final signalsBySong = <String, List<TasteSignalEntry>>{};
+    final hasPlayTelemetry = <String>{};
+    for (final sig in signals) {
+      signalsBySong.putIfAbsent(sig.songId, () => []).add(sig);
+      if (sig.signalType == 'play' || sig.signalType == 'skip') {
+        hasPlayTelemetry.add(sig.songId);
       }
     }
 
-    final sortedGenres = genreCounts.entries.toList()
+    final trackAffinities = <String, double>{};
+    final artistAffinities = <String, double>{};
+    final artistCooldowns = <String, double>{};
+    final artistDisplayNames = <String, String>{};
+    final weightedGenres = <String, double>{};
+    final lastPlayedAt = <String, DateTime>{};
+    final lastSkippedAt = <String, DateTime>{};
+    final skippedSongIds = <String>{};
+    final earnedSongIds = <String>{};
+
+    void registerArtistName(Song song) {
+      final cleanArtist = InnerTubeService.cleanArtistText(song.artist);
+      final key = primaryArtistKey(song.artist);
+      if (key.isNotEmpty &&
+          cleanArtist.isNotEmpty &&
+          cleanArtist.toLowerCase() != 'unknown' &&
+          cleanArtist.toLowerCase() != 'unknown artist') {
+        artistDisplayNames.putIfAbsent(key, () => cleanArtist);
+      }
+    }
+
+    for (final entry in songById.entries) {
+      final songId = entry.key;
+      final song = entry.value;
+      registerArtistName(song);
+      final artistKey = primaryArtistKey(song.artist);
+      final genre = inferGenre(song);
+
+      double trackScore = 0.0;
+      double artistDelta = 0.0;
+      double genreDelta = 0.0;
+      bool earned = likedIds.contains(songId);
+      int meaningfulPlayCount = 0;
+      bool hasCompletedBonus = false;
+
+      final songSignals = signalsBySong[songId];
+      if (songSignals != null && songSignals.isNotEmpty) {
+        final chronological = List<TasteSignalEntry>.from(songSignals)
+          ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+
+        for (final sig in chronological) {
+          final decay = recencyDecay(sig.timestamp, refNow);
+          if (sig.signalType == 'search_select') {
+            trackScore += 2.0 * decay;
+            artistDelta += 1.0 * decay;
+            genreDelta += 1.0 * decay;
+            continue;
+          }
+
+          final effDur = sig.trackDurationSeconds > 0
+              ? sig.trackDurationSeconds
+              : song.duration;
+          final ratio = effDur > 0 ? (sig.listenedSeconds / effDur) : 0.0;
+          final isSkip = !sig.completed &&
+              (sig.isEarlySkip ||
+                  sig.signalType == 'skip' ||
+                  sig.listenedSeconds < 20 ||
+                  (effDur > 0 && ratio < 0.25));
+
+          if (isSkip) {
+            trackScore -= 2.5 * decay;
+            if (artistKey.isNotEmpty) {
+              artistCooldowns[artistKey] =
+                  (artistCooldowns[artistKey] ?? 0.0) + (0.75 * decay);
+            }
+            skippedSongIds.add(songId);
+            final prevSkip = lastSkippedAt[songId];
+            if (prevSkip == null || sig.timestamp.isAfter(prevSkip)) {
+              lastSkippedAt[songId] = sig.timestamp;
+            }
+            continue;
+          }
+
+          final isCompleted = sig.completed || (effDur > 0 && ratio >= 0.80);
+          final isMeaningful = isCompleted ||
+              (effDur > 0 && ratio >= 0.50) ||
+              (effDur == 0 && sig.listenedSeconds >= 60);
+
+          final prevPlay = lastPlayedAt[songId];
+          if (prevPlay == null || sig.timestamp.isAfter(prevPlay)) {
+            lastPlayedAt[songId] = sig.timestamp;
+          }
+
+          if (isCompleted) {
+            meaningfulPlayCount++;
+            earned = true;
+            final double baseWeight;
+            if (meaningfulPlayCount == 1) {
+              baseWeight = 3.0;
+              hasCompletedBonus = true;
+            } else if (!hasCompletedBonus) {
+              baseWeight = 3.0; // +1.5 replay + +1.5 completion upgrade
+              hasCompletedBonus = true;
+            } else {
+              baseWeight = 1.5; // +1.5 per replay
+            }
+            final delta = baseWeight * decay;
+            trackScore += delta;
+            artistDelta += delta;
+            genreDelta += delta;
+          } else if (isMeaningful) {
+            meaningfulPlayCount++;
+            earned = true;
+            final delta = 1.5 * decay;
+            trackScore += delta;
+            artistDelta += delta;
+            genreDelta += delta;
+          } else {
+            // Between 25% and 50% (and >= 20s): mild engagement without unlocking foreign taste
+            trackScore += 0.5 * decay;
+          }
+        }
+      }
+
+      // Explicit Like (+5.0 with long-term artist/taste anchor floor)
+      if (likedIds.contains(songId)) {
+        final likedAt = likedTimestamps[songId];
+        final likeDecay =
+            likedAt != null ? recencyDecay(likedAt, refNow) : 0.5;
+        final likeWeight = 5.0 * (0.4 + 0.6 * likeDecay);
+        trackScore += likeWeight;
+        artistDelta += likeWeight;
+        genreDelta += likeWeight;
+        earned = true;
+      }
+
+      // Legacy history entries lacking playback telemetry (keeps addToHistory-only flows compatible)
+      final histIdx = history.indexWhere((s) => s.id == songId);
+      if (histIdx >= 0 && !hasPlayTelemetry.contains(songId)) {
+        final legacyDecay =
+            math.pow(0.85, histIdx).toDouble().clamp(0.25, 1.0);
+        final legacyWeight = 2.0 * legacyDecay;
+        trackScore += legacyWeight;
+        artistDelta += legacyWeight;
+        genreDelta += legacyWeight;
+        earned = true;
+      }
+
+      if (earned) {
+        earnedSongIds.add(songId);
+      }
+
+      trackAffinities[songId] = trackScore;
+      if (artistKey.isNotEmpty && artistDelta != 0.0) {
+        artistAffinities[artistKey] =
+            (artistAffinities[artistKey] ?? 0.0) + artistDelta;
+      }
+      if (genreDelta > 0.0) {
+        weightedGenres[genre] = (weightedGenres[genre] ?? 0.0) + genreDelta;
+      }
+    }
+
+    // Apply early-skip seed cooldowns to artist affinity scores
+    for (final entry in artistCooldowns.entries) {
+      artistAffinities[entry.key] =
+          (artistAffinities[entry.key] ?? 0.0) - entry.value;
+    }
+
+    // Only keep tracks with positive earned affinity as seeds
+    final topSeedSongs = earnedSongIds
+        .map((id) => songById[id])
+        .whereType<Song>()
+        .where((s) => (trackAffinities[s.id] ?? 0.0) > 0.0)
+        .toList()
+      ..sort((a, b) {
+        final sa = (trackAffinities[a.id] ?? 0.0) +
+            ((artistAffinities[primaryArtistKey(a.artist)] ?? 0.0) * 0.25);
+        final sb = (trackAffinities[b.id] ?? 0.0) +
+            ((artistAffinities[primaryArtistKey(b.artist)] ?? 0.0) * 0.25);
+        return sb.compareTo(sa);
+      });
+
+    // Identify forgotten favorites: liked or high-affinity songs not played in 14+ days
+    const forgottenAge = Duration(days: 14);
+    final forgottenFavorites = <Song>[];
+    for (final song in songById.values) {
+      if (!earnedSongIds.contains(song.id)) continue;
+      final aff = trackAffinities[song.id] ?? 0.0;
+      final isLiked = likedIds.contains(song.id);
+      if (!isLiked && aff < 2.0) continue;
+      final lastPlay = lastPlayedAt[song.id];
+      final likedAt = likedTimestamps[song.id];
+      final stalePlay =
+          lastPlay == null || refNow.difference(lastPlay) >= forgottenAge;
+      if (!stalePlay) continue;
+      // Avoid calling a brand-new today's like "forgotten" unless it was liked >= 14d ago (or un-timestamped older back-catalog)
+      final staleLike = !isLiked ||
+          likedAt == null ||
+          refNow.difference(likedAt) >= forgottenAge;
+      if (staleLike || (lastPlay != null && refNow.difference(lastPlay) >= forgottenAge)) {
+        forgottenFavorites.add(song);
+      }
+    }
+    forgottenFavorites.sort((a, b) =>
+        (trackAffinities[b.id] ?? 0.0).compareTo(trackAffinities[a.id] ?? 0.0));
+
+    final sortedGenreEntries = weightedGenres.entries.toList()
       ..sort((a, b) => b.value.compareTo(a.value));
-    final sortedArtists = artistCounts.entries.toList()
+    final genreWeightsInt = <String, int>{
+      for (final e in sortedGenreEntries) e.key: e.value.round().clamp(1, 10000),
+    };
+
+    final sortedArtists = artistAffinities.entries
+        .where((e) => e.value > 0.0)
+        .toList()
       ..sort((a, b) => b.value.compareTo(a.value));
+    final topArtists = sortedArtists
+        .take(8)
+        .map((e) => artistDisplayNames[e.key] ?? e.key)
+        .toList();
+
+    final listenedIds = <String>{
+      ...earnedSongIds,
+      ...history.map((s) => s.id),
+      ...likedIds,
+    };
 
     return UserTasteProfile(
-      genreWeights: genreCounts,
-      topGenres: sortedGenres.map((e) => e.key).toList(),
-      topArtists: sortedArtists.take(5).map((e) => e.key).toList(),
+      genreWeights: genreWeightsInt,
+      topGenres: sortedGenreEntries.map((e) => e.key).toList(),
+      topArtists: topArtists,
       listenedSongIds: listenedIds,
-      hasHistory: true,
+      hasHistory: topSeedSongs.isNotEmpty ||
+          liked.isNotEmpty ||
+          history.any((s) => !skippedSongIds.contains(s.id)),
+      trackAffinities: Map.unmodifiable(trackAffinities),
+      artistAffinities: Map.unmodifiable(artistAffinities),
+      artistDisplayNames: Map.unmodifiable(artistDisplayNames),
+      weightedGenreScores: Map.unmodifiable(weightedGenres),
+      topSeedSongs: List.unmodifiable(topSeedSongs),
+      forgottenFavoriteSongs: List.unmodifiable(forgottenFavorites),
+      skippedSongIds: Set.unmodifiable(skippedSongIds),
+      lastPlayedAt: Map.unmodifiable(lastPlayedAt),
+      lastSkippedAt: Map.unmodifiable(lastSkippedAt),
+      earnedSongIds: Set.unmodifiable(earnedSongIds),
     );
   }
 
@@ -643,14 +940,37 @@ class RecommendationService {
     }
   }
 
+  static void _pruneRelatedTracksCache(DateTime now) {
+    _relatedTracksCache.removeWhere(
+      (_, entry) => now.difference(entry.cachedAt) >= _relatedTracksCacheTtl,
+    );
+  }
+
+  static void _prunePersonalizedShelvesCache(DateTime now) {
+    _personalizedShelvesCache.removeWhere(
+      (_, entry) => now.difference(entry.cachedAt) >= _shelvesCacheTtl,
+    );
+  }
+
   /// Fetches similar/related songs for [recentSong] via InnerTube `next` (`RDAMVM`)
   /// and `MPTRt_` related-artist tabs, falling back to artist/genre discovery
-  /// search if radio endpoints yield nothing.
+  /// search if radio endpoints yield nothing. Cached with LRU + TTL bounds.
   static Future<List<Song>> getRelatedTracksForRecentSong(
     Song recentSong, {
     String? gl,
     String? hl,
   }) async {
+    final cacheKey = '${recentSong.id}:${gl ?? ""}:${hl ?? ""}';
+    final now = DateTime.now();
+    _pruneRelatedTracksCache(now);
+    final cached = _relatedTracksCache.remove(cacheKey);
+    if (cached != null &&
+        cached.songs.isNotEmpty &&
+        now.difference(cached.cachedAt) < _relatedTracksCacheTtl) {
+      _relatedTracksCache[cacheKey] = cached;
+      return cached.songs;
+    }
+
     final seedNormalized = normalizeTrackKey(recentSong.title);
     final seedArtist = primaryArtistKey(recentSong.artist);
     final related = <Song>[];
@@ -708,7 +1028,19 @@ class RecommendationService {
       } catch (_) {}
     }
 
-    return related.take(20).toList();
+    final result = List<Song>.unmodifiable(related.take(20).toList());
+    if (result.isNotEmpty) {
+      _pruneRelatedTracksCache(DateTime.now());
+      _relatedTracksCache.remove(cacheKey);
+      while (_relatedTracksCache.length >= maxRelatedTracksCacheEntries) {
+        _relatedTracksCache.remove(_relatedTracksCache.keys.first);
+      }
+      _relatedTracksCache[cacheKey] = (
+        songs: result,
+        cachedAt: DateTime.now(),
+      );
+    }
+    return result;
   }
 
   /// Searches targeted single tracks for a given language and genre
@@ -1263,31 +1595,35 @@ class RecommendationService {
     ).songs;
   }
 
-  /// Selects up to [maxSeeds] diverse seed tracks from recent plays and liked songs.
-  /// Allows any language the user explicitly played or liked (earned taste).
-  static List<Song> _selectDiverseTasteSeeds({
-    required List<Song> history,
-    required List<Song> liked,
+  /// Selects up to [maxSeeds] distinct affinity seed tracks spanning different top artists
+  /// (never multiple songs by the same artist) from earned taste signals.
+  @visibleForTesting
+  static List<Song> selectDiverseTasteSeeds({
+    required UserTasteProfile tasteProfile,
     Song? activeSong,
-    int maxSeeds = 2,
+    int maxSeeds = 4,
   }) {
     final seeds = <Song>[];
     final usedArtists = <String>{};
     final usedIds = <String>{};
 
-    // Interleave latest plays and latest likes so likes immediately influence Quick Picks
-    final combined = <Song>[];
-    final maxLen = history.length > liked.length ? history.length : liked.length;
-    for (int i = 0; i < maxLen; i++) {
-      if (i < history.length) combined.add(history[i]);
-      if (i < liked.length) combined.add(liked[i]);
-    }
+    final orderedCandidates = <Song>[
+      if (activeSong != null &&
+          !activeSong.isPodcast &&
+          tasteProfile.earnedSongIds.contains(activeSong.id) &&
+          (tasteProfile.trackAffinities[activeSong.id] ?? 0.0) > 0.0)
+        activeSong,
+      ...tasteProfile.topSeedSongs,
+    ];
 
-    for (final s in combined) {
+    for (final s in orderedCandidates) {
       if (s.isPodcast) continue;
+      if (!tasteProfile.earnedSongIds.contains(s.id)) continue;
+      if ((tasteProfile.trackAffinities[s.id] ?? 0.0) <= 0.0) continue;
       if (!usedIds.add(s.id)) continue;
+
       final artistKey = primaryArtistKey(s.artist);
-      if (artistKey.isNotEmpty && usedArtists.contains(artistKey) && seeds.isNotEmpty) {
+      if (artistKey.isNotEmpty && usedArtists.contains(artistKey)) {
         continue;
       }
       if (artistKey.isNotEmpty) usedArtists.add(artistKey);
@@ -1295,15 +1631,11 @@ class RecommendationService {
       if (seeds.length >= maxSeeds) break;
     }
 
-    if (seeds.isEmpty && activeSong != null && !activeSong.isPodcast) {
-      seeds.add(activeSong);
-    }
-
     return seeds;
   }
 
-  /// Applies version deduplication, active-track suppression, and per-artist capping
-  /// (`maxPerArtist`, default 2) while preferring broad artist variety in top slots.
+  /// Applies version deduplication (remix/live/slowed/reverb), active-track suppression,
+  /// and per-artist capping (`maxPerArtist`, default 2) while preferring broad artist variety.
   @visibleForTesting
   static List<Song> diversifyAndCapQuickPicks(
     List<Song> candidates, {
@@ -1317,6 +1649,7 @@ class RecommendationService {
 
     final seenIds = <String>{};
     final seenSignatures = <String>{};
+    final seenVersionTitles = <String>{};
     final artistCounts = <String, int>{};
     final primaryPass = <Song>[];
     final overflowPass = <Song>[];
@@ -1327,11 +1660,15 @@ class RecommendationService {
 
       final normTitle = normalizeTrackKey(raw.title);
       final artistKey = primaryArtistKey(raw.artist);
+      final hasVersionTag = _hasVersionMarker(raw.title);
 
-      // Prevent revisited/live/remix/acoustic duplicates of the active playing song
+      // Prevent revisited/live/remix/slowed/reverb duplicates of the active playing song
       if (activeNormTitle.isNotEmpty &&
           normTitle == activeNormTitle &&
-          (activeArtist.isEmpty || artistKey.isEmpty || artistKey == activeArtist)) {
+          (hasVersionTag ||
+              activeArtist.isEmpty ||
+              artistKey.isEmpty ||
+              artistKey == activeArtist)) {
         continue;
       }
 
@@ -1339,7 +1676,15 @@ class RecommendationService {
       final signature = artistKey.isNotEmpty ? '$normTitle|$artistKey' : normTitle;
       if (normTitle.isNotEmpty && !seenSignatures.add(signature)) continue;
 
+      // Suppress remix/live/slowed/reverb versions of any song already included in the list
+      if (normTitle.isNotEmpty &&
+          hasVersionTag &&
+          seenVersionTitles.contains(normTitle)) {
+        continue;
+      }
+
       if (artistKey.isEmpty) {
+        if (normTitle.isNotEmpty) seenVersionTitles.add(normTitle);
         primaryPass.add(raw);
         continue;
       }
@@ -1347,6 +1692,7 @@ class RecommendationService {
       final currentCount = artistCounts[artistKey] ?? 0;
       if (currentCount >= maxPerArtist) continue;
       artistCounts[artistKey] = currentCount + 1;
+      if (normTitle.isNotEmpty) seenVersionTitles.add(normTitle);
 
       if (currentCount == 0) {
         primaryPass.add(raw);
@@ -1359,14 +1705,16 @@ class RecommendationService {
     return result.take(maxCount).toList();
   }
 
-  /// Core Recommendation Algorithm: blends selected-language discovery with similar-song
-  /// seeds from recent plays & likes, preserving earned user taste across languages
-  /// while capping tracks per artist and deduplicating versions.
+  /// Core Recommendation Algorithm: multi-cluster taste intersection across 3-4 distinct
+  /// affinity seeds, scoring by artist affinity, multi-seed overlap, 72h novelty boost,
+  /// and skip cooldown, while preserving entry-gate language filtering & artist diversity.
   static Future<List<Song>> getPersonalizedQuickPicks({
     List<String>? languages,
     String mood = 'All',
     Song? activeSong,
+    DateTime? now,
   }) async {
+    final refNow = now ?? DateTime.now();
     final activeLanguages = (languages != null && languages.isNotEmpty)
         ? languages
         : DatabaseService.getMusicLanguages();
@@ -1375,150 +1723,266 @@ class RecommendationService {
       allSelectedLanguages: activeLanguages,
     );
 
-    final tasteProfile = getUserTasteProfile();
-    final history = DatabaseService.getHistory();
-    final liked = DatabaseService.getLikedSongs();
+    final tasteProfile = getUserTasteProfile(now: refNow);
     final seeds = tasteProfile.hasHistory
-        ? _selectDiverseTasteSeeds(
-            history: history,
-            liked: liked,
+        ? selectDiverseTasteSeeds(
+            tasteProfile: tasteProfile,
             activeSong: activeSong,
-            maxSeeds: 2,
+            maxSeeds: 4,
           )
         : const <Song>[];
 
-    final tasks = <Future<List<Song>>>[];
-
     // Task 1: Baseline selected-language trending singles (strict entry-gate)
-    tasks.add(searchTrendingSinglesForLanguages(activeLanguages, mood: mood));
+    final trendingFuture = searchTrendingSinglesForLanguages(
+      activeLanguages,
+      mood: mood,
+    );
 
-    // Task 2: Related/radio tracks seeded from user's plays & likes (earned taste allowed!)
-    if (seeds.isNotEmpty) {
-      tasks.add(
-        Future.wait(
-          seeds.map(
-            (seed) => getRelatedTracksForRecentSong(
-              seed,
-              gl: primaryConfig.gl,
-              hl: primaryConfig.hl,
+    // Task 2: Related/radio tracks fetched in parallel across 3-4 distinct taste seeds
+    final relatedListsFuture = seeds.isNotEmpty
+        ? Future.wait(
+            seeds.map(
+              (seed) => getRelatedTracksForRecentSong(
+                seed,
+                gl: primaryConfig.gl,
+                hl: primaryConfig.hl,
+              ),
             ),
-          ),
-        ).then((lists) {
-          final interleaved = <Song>[];
-          final maxLen = lists.fold<int>(0, (m, l) => l.length > m ? l.length : m);
-          for (int i = 0; i < maxLen; i++) {
-            for (final l in lists) {
-              if (i < l.length) interleaved.add(l[i]);
-            }
-          }
-          return interleaved;
-        }),
-      );
+          )
+        : Future.value(const <List<Song>>[]);
 
-      final topGenre = tasteProfile.dominantGenre;
-      final targetLangs = activeLanguages.take(3).toList();
-      final genreTasks = targetLangs.map((l) {
-        final config = getLanguageConfig(l, allSelectedLanguages: activeLanguages);
-        return getGenreTracks(l, topGenre, gl: config.gl, hl: config.hl);
-      });
-      tasks.add(Future.wait(genreTasks).then((genreResultsList) {
-        final mergedGenreTracks = <Song>[];
-        final maxG = genreResultsList.fold<int>(0, (m, l) => l.length > m ? l.length : m);
-        for (int i = 0; i < maxG; i++) {
-          for (final list in genreResultsList) {
-            if (i < list.length) {
-              mergedGenreTracks.add(list[i]);
+    // Task 3: Top-genre discovery across up to 3 active languages
+    final genreFuture = seeds.isNotEmpty
+        ? Future.wait(
+            activeLanguages.take(3).map((l) {
+              final config = getLanguageConfig(
+                l,
+                allSelectedLanguages: activeLanguages,
+              );
+              return getGenreTracks(
+                l,
+                tasteProfile.dominantGenre,
+                gl: config.gl,
+                hl: config.hl,
+              );
+            }),
+          ).then((genreResultsList) {
+            final mergedGenreTracks = <Song>[];
+            final maxG = genreResultsList.fold<int>(
+              0,
+              (m, l) => l.length > m ? l.length : m,
+            );
+            for (int i = 0; i < maxG; i++) {
+              for (final list in genreResultsList) {
+                if (i < list.length) {
+                  mergedGenreTracks.add(list[i]);
+                }
+              }
             }
-          }
-        }
-        return mergedGenreTracks;
-      }));
-    } else {
-      tasks.add(Future.value(<Song>[]));
-      tasks.add(Future.value(<Song>[]));
-    }
+            return mergedGenreTracks;
+          })
+        : Future.value(const <Song>[]);
 
-    final taskResults = await Future.wait(tasks);
-    final trendingResults = taskResults[0];
-    final relatedResults = taskResults[1];
-    final genreResults = taskResults[2];
+    final trendingResults = await trendingFuture;
+    final relatedPerSeed = await relatedListsFuture;
+    final genreResults = await genreFuture;
 
     final trendingPool = <Song>[];
     final seenTrending = <String>{};
     for (final s in trendingResults) {
-      if (!s.isPodcast && isSingleSong(s) && seenTrending.add(s.id)) {
+      if (!s.isPodcast &&
+          isSingleSong(s) &&
+          !tasteProfile.skippedSongIds.contains(s.id) &&
+          seenTrending.add(s.id)) {
         trendingPool.add(s);
       }
     }
 
-    final task2Ids = relatedResults.map((s) => s.id).toSet();
+    // Track multi-seed overlap and primary cluster provenance
+    final seedOverlapIds = <String, Set<int>>{};
+    final seedOverlapSigs = <String, Set<int>>{};
+    final primaryClusterById = <String, int>{};
+    final relatedPool = <Song>[];
+    final task2Ids = <String>{};
+
+    for (int clusterIdx = 0; clusterIdx < relatedPerSeed.length; clusterIdx++) {
+      for (final s in relatedPerSeed[clusterIdx]) {
+        if (s.isPodcast || !isSingleSong(s)) continue;
+        task2Ids.add(s.id);
+        seedOverlapIds.putIfAbsent(s.id, () => <int>{}).add(clusterIdx);
+        final sig = _normalizedSongSignature(s);
+        if (sig.isNotEmpty) {
+          seedOverlapSigs.putIfAbsent(sig, () => <int>{}).add(clusterIdx);
+        }
+        primaryClusterById.putIfAbsent(s.id, () => clusterIdx);
+        relatedPool.add(s);
+      }
+    }
+
     final task3Ids = genreResults.map((s) => s.id).toSet();
     final seedArtistKeys = seeds
         .map((s) => primaryArtistKey(s.artist))
         .where((k) => k.isNotEmpty)
         .toSet();
 
-    // Rank personalized candidates: blend related artists + user's taste genres without stripping earned languages.
-    final personalizedCandidates = [...relatedResults, ...genreResults];
-    final personalizedScored = <Song, double>{};
-    for (final song in personalizedCandidates) {
-      if (song.isPodcast || !isSingleSong(song)) continue;
+    // Pool & score candidates across taste clusters
+    final candidateMap = <String, Song>{};
+    for (final s in [...relatedPool, ...genreResults]) {
+      if (!s.isPodcast && isSingleSong(s)) {
+        candidateMap.putIfAbsent(s.id, () => s);
+      }
+    }
 
-      double score = 50.0;
+    final scored = <String, double>{};
+    const noveltyThreshold = Duration(hours: 72);
+
+    for (final song in candidateMap.values) {
+      double score = 40.0;
       final songGenre = inferGenre(song);
       final songArtistKey = primaryArtistKey(song.artist);
+      final sig = _normalizedSongSignature(song);
 
-      if (tasteProfile.genreWeights.containsKey(songGenre)) {
-        score += 25.0;
+      // 1. Similarity overlap across multiple seeds
+      final idClusters = seedOverlapIds[song.id]?.length ?? 0;
+      final sigClusters = sig.isNotEmpty ? (seedOverlapSigs[sig]?.length ?? 0) : 0;
+      final overlapCount = idClusters > sigClusters ? idClusters : sigClusters;
+      if (overlapCount >= 2) {
+        score += 28.0 + ((overlapCount - 2) * 12.0);
+      } else if (task2Ids.contains(song.id)) {
+        final isSeedArtist =
+            songArtistKey.isNotEmpty && seedArtistKeys.contains(songArtistKey);
+        score += isSeedArtist ? 8.0 : 16.0;
       }
 
-      if (task2Ids.contains(song.id)) {
-        // Boost related-artist tracks slightly above same-artist repetitions so variety stays fresh
-        final isSeedArtist = songArtistKey.isNotEmpty && seedArtistKeys.contains(songArtistKey);
-        score += isSeedArtist ? 15.0 : 28.0;
-      }
-
-      if (task3Ids.contains(song.id)) {
-        score += 18.0;
-      }
-
-      for (final artist in tasteProfile.topArtists) {
-        if (song.artist.toLowerCase().contains(artist.toLowerCase())) {
-          score += 18.0;
-          break;
+      // 2. Artist affinity match from weighted profile
+      if (songArtistKey.isNotEmpty) {
+        final artistAff = tasteProfile.artistAffinities[songArtistKey] ?? 0.0;
+        if (artistAff > 0.0) {
+          score += (artistAff * 4.0).clamp(0.0, 28.0);
+        } else if (artistAff < 0.0) {
+          score += (artistAff * 4.0).clamp(-24.0, 0.0);
         }
       }
 
-      if (tasteProfile.listenedSongIds.contains(song.id)) {
-        score -= 25.0;
+      // 3. Genre match & Task 3 genre discovery boost
+      final genreScore = tasteProfile.weightedGenreScores[songGenre] ?? 0.0;
+      if (genreScore > 0.0) {
+        score += (genreScore * 1.5).clamp(4.0, 14.0);
+      }
+      if (task3Ids.contains(song.id)) {
+        score += 8.0;
       }
 
-      personalizedScored[song] = score;
+      // 4. Novelty boost: unplayed (+16) or not played in last 72h (+10); recent play penalty (-22)
+      final lastPlay = tasteProfile.lastPlayedAt[song.id];
+      if (lastPlay == null && !tasteProfile.listenedSongIds.contains(song.id)) {
+        score += 16.0;
+      } else if (lastPlay != null &&
+          refNow.difference(lastPlay) >= noveltyThreshold) {
+        score += 10.0;
+      } else {
+        score -= 22.0;
+      }
+
+      // 5. Penalty for recently skipped tracks & negative track affinity
+      final lastSkip = tasteProfile.lastSkippedAt[song.id];
+      if (lastSkip != null) {
+        score -= refNow.difference(lastSkip) < noveltyThreshold ? 65.0 : 35.0;
+      }
+      final trackAff = tasteProfile.trackAffinities[song.id] ?? 0.0;
+      if (trackAff < 0.0) {
+        score += (trackAff * 8.0).clamp(-30.0, 0.0);
+      }
+
+      // Prefer clean originals over remix/live/slowed uploads
+      if (_hasVersionMarker(song.title)) {
+        score -= 8.0;
+      }
+
+      scored[song.id] = score;
     }
 
-    final sortedPersonalized = personalizedScored.keys.toList()
-      ..sort((a, b) => personalizedScored[b]!.compareTo(personalizedScored[a]!));
+    // Interleave across taste clusters (fresh multi-seed intersections -> per-seed fresh -> genre -> recent/skipped)
+    final intersectionCluster = <Song>[];
+    final perSeedBuckets = List<List<Song>>.generate(seeds.length, (_) => <Song>[]);
+    final genreBucket = <Song>[];
+    final recentlyPlayedBucket = <Song>[];
+    final skippedBucket = <Song>[];
 
-    final personalizedPool = <Song>[];
+    final sortedIds = scored.keys.toList()
+      ..sort((a, b) => scored[b]!.compareTo(scored[a]!));
+
+    for (final id in sortedIds) {
+      final song = candidateMap[id]!;
+      final isSkipped = tasteProfile.lastSkippedAt.containsKey(id) ||
+          (tasteProfile.trackAffinities[id] ?? 0.0) < 0.0;
+      if (isSkipped) {
+        skippedBucket.add(song);
+        continue;
+      }
+
+      final lastPlay = tasteProfile.lastPlayedAt[id];
+      final isRecentlyPlayed = (lastPlay != null &&
+              refNow.difference(lastPlay) < noveltyThreshold) ||
+          (lastPlay == null && tasteProfile.listenedSongIds.contains(id));
+      if (isRecentlyPlayed) {
+        recentlyPlayedBucket.add(song);
+        continue;
+      }
+
+      final sig = _normalizedSongSignature(song);
+      final overlap = math.max(
+        seedOverlapIds[id]?.length ?? 0,
+        sig.isNotEmpty ? (seedOverlapSigs[sig]?.length ?? 0) : 0,
+      );
+      if (overlap >= 2) {
+        intersectionCluster.add(song);
+      } else if (primaryClusterById.containsKey(id)) {
+        final idx = primaryClusterById[id]!;
+        if (idx >= 0 && idx < perSeedBuckets.length) {
+          perSeedBuckets[idx].add(song);
+        } else {
+          genreBucket.add(song);
+        }
+      } else {
+        genreBucket.add(song);
+      }
+    }
+
+    final personalizedPool = <Song>[...intersectionCluster];
+    final maxClusterLen =
+        perSeedBuckets.fold<int>(0, (m, l) => l.length > m ? l.length : m);
+    for (int i = 0; i < maxClusterLen; i++) {
+      for (final bucket in perSeedBuckets) {
+        if (i < bucket.length) {
+          personalizedPool.add(bucket[i]);
+        }
+      }
+    }
+    personalizedPool.addAll(genreBucket);
+    personalizedPool.addAll(recentlyPlayedBucket);
+    personalizedPool.addAll(skippedBucket);
+
+    final dedupedPersonalized = <Song>[];
     final seenPersonalized = <String>{};
-    for (final s in sortedPersonalized) {
+    for (final s in personalizedPool) {
       if (seenPersonalized.add(s.id)) {
-        personalizedPool.add(s);
+        dedupedPersonalized.add(s);
       }
     }
 
     final blendedResult = _blendIntoSlotsWithOrigins(
       trendingPool: trendingPool,
-      personalizedPool: personalizedPool,
+      personalizedPool: dedupedPersonalized,
       task2HistoryIds: task2Ids,
       task3GenreIds: task3Ids,
     );
 
-    final candidateSongs = <Song>[...blendedResult.songs];
     var finalSongs = diversifyAndCapQuickPicks(
-      candidateSongs,
+      blendedResult.songs,
       activeSong: activeSong,
       maxPerArtist: 2,
+      maxCount: 24,
     );
 
     // Ensure Quick Picks fills at least 4 columns x 4 rows (16 tracks minimum)
@@ -1564,6 +2028,7 @@ class RecommendationService {
         combinedWithBackfill,
         activeSong: activeSong,
         maxPerArtist: 2,
+        maxCount: 24,
       );
     }
 
@@ -1579,7 +2044,7 @@ class RecommendationService {
         ? seeds.map((s) => '"${s.title}" (${s.id})').join(', ')
         : 'none';
     LogService.info(
-      'getPersonalizedQuickPicks activeLanguages=$activeLanguages mood=$mood seeds=[$historyDesc] Task1=${trendingPool.length} Task2=${relatedResults.length} Task3=${genreResults.length} personalized=${personalizedPool.length} final=${cleanedSongs.length}',
+      'getPersonalizedQuickPicks activeLanguages=$activeLanguages mood=$mood seeds=[$historyDesc] Task1=${trendingPool.length} Task2=${relatedPool.length} Task3=${genreResults.length} personalized=${dedupedPersonalized.length} final=${cleanedSongs.length}',
       tag: 'Feed',
     );
     final top6Log = cleanedSongs.take(6).toList().asMap().entries.map((entry) {
@@ -1594,6 +2059,347 @@ class RecommendationService {
     );
 
     return cleanedSongs;
+  }
+
+  /// Generates 3-4 genuinely personalized horizontal shelves for "More For You":
+  /// 1. "Because you listen to [Top Artist]" (#1 & optional #2 top artist deep cuts + related artists)
+  /// 2. "Mixes & Forgotten Favorites" (older liked/high-affinity tracks >= 14d blended with similar)
+  /// 3. "Fresh in [Selected Language / Top Genre]" (language-gated new/trending filtered to taste)
+  static Future<List<PersonalizedShelf>> getMoreForYouShelves({
+    List<String>? languages,
+    String mood = 'All',
+    List<Song> excludeQuickPicks = const [],
+    DateTime? now,
+    bool forceRefresh = false,
+  }) async {
+    final refNow = now ?? DateTime.now();
+    final activeLanguages = (languages != null && languages.isNotEmpty)
+        ? languages
+        : DatabaseService.getMusicLanguages();
+    final effectiveLangs =
+        activeLanguages.isNotEmpty ? activeLanguages : const ['English'];
+    final primaryLang = effectiveLangs.first;
+    final primaryConfig = getLanguageConfig(
+      primaryLang,
+      allSelectedLanguages: effectiveLangs,
+    );
+
+    final tasteProfile = getUserTasteProfile(now: refNow);
+    final cacheKey =
+        '${DatabaseService.tasteVersion}:$mood:${effectiveLangs.join(",")}';
+
+    _prunePersonalizedShelvesCache(refNow);
+    if (!forceRefresh) {
+      final cached = _personalizedShelvesCache.remove(cacheKey);
+      if (cached != null &&
+          cached.shelves.isNotEmpty &&
+          refNow.difference(cached.cachedAt) < _shelvesCacheTtl) {
+        _personalizedShelvesCache[cacheKey] = cached;
+        return cached.shelves;
+      }
+    }
+
+    final quickPickIds = excludeQuickPicks.map((s) => s.id).toSet();
+
+    List<Song> cleanAndDiversifyShelf(
+      List<Song> rawCandidates, {
+      int maxPerArtist = 2,
+      int maxCount = 14,
+      bool deprioritizeQuickPicks = true,
+    }) {
+      final nonQp = <Song>[];
+      final qpFallback = <Song>[];
+      for (final s in rawCandidates) {
+        if (s.isPodcast || !isSingleSong(s)) continue;
+        if (tasteProfile.skippedSongIds.contains(s.id)) continue;
+        if (deprioritizeQuickPicks && quickPickIds.contains(s.id)) {
+          qpFallback.add(s);
+        } else {
+          nonQp.add(s);
+        }
+      }
+      var result = diversifyAndCapQuickPicks(
+        nonQp,
+        maxPerArtist: maxPerArtist,
+        maxCount: maxCount,
+      );
+      if (result.length < 6 && qpFallback.isNotEmpty) {
+        result = diversifyAndCapQuickPicks(
+          [...result, ...qpFallback],
+          maxPerArtist: maxPerArtist,
+          maxCount: maxCount,
+        );
+      }
+      return result.map((s) {
+        final cleaned = InnerTubeService.cleanArtistText(s.artist);
+        return (cleaned.isNotEmpty && cleaned != s.artist)
+            ? s.copyWith(artist: cleaned)
+            : s;
+      }).toList();
+    }
+
+    // 1. "Because you listen to [Top Artist]" shelves (#1 and #2 distinct top artists)
+    final artistSeedTasks = <Future<PersonalizedShelf?>>[];
+    final topArtistKeysUsed = <String>{};
+    final artistSeeds = <({String artistName, String artistKey, Song seed})>[];
+
+    for (final artistName in tasteProfile.topArtists) {
+      final key = primaryArtistKey(artistName);
+      if (key.isEmpty || !topArtistKeysUsed.add(key)) continue;
+      final seedSong = tasteProfile.topSeedSongs.cast<Song?>().firstWhere(
+            (s) => s != null && primaryArtistKey(s.artist) == key,
+            orElse: () => null,
+          );
+      if (seedSong != null) {
+        artistSeeds.add((artistName: artistName, artistKey: key, seed: seedSong));
+      }
+      if (artistSeeds.length >= 2) break;
+    }
+
+    for (final target in artistSeeds) {
+      artistSeedTasks.add(() async {
+        final candidates = <Song>[];
+        try {
+          final relFuture = getRelatedTracksForRecentSong(
+            target.seed,
+            gl: primaryConfig.gl,
+            hl: primaryConfig.hl,
+          );
+          final deepCutsFuture = InnerTubeService.search(
+            '${target.artistName} songs',
+            filter: SearchFilter.songs,
+            gl: primaryConfig.gl,
+            hl: primaryConfig.hl,
+          ).then((r) => r.songs).catchError((_) => const <Song>[]);
+
+          final results = await Future.wait([relFuture, deepCutsFuture]);
+          final related = results[0];
+          final deepCuts = results[1]
+              .where((s) => s.id != target.seed.id)
+              .toList();
+
+          // Interleave deep cuts by the artist with related-artist discoveries
+          final sameArtistCuts = <Song>[];
+          final relatedArtistTracks = <Song>[];
+          for (final s in [...deepCuts, ...related]) {
+            if (primaryArtistKey(s.artist) == target.artistKey) {
+              sameArtistCuts.add(s);
+            } else {
+              relatedArtistTracks.add(s);
+            }
+          }
+          final maxLen = math.max(sameArtistCuts.length, relatedArtistTracks.length);
+          for (int i = 0; i < maxLen; i++) {
+            if (i < relatedArtistTracks.length) {
+              candidates.add(relatedArtistTracks[i]);
+            }
+            if (i < sameArtistCuts.length && i < 3) {
+              candidates.add(sameArtistCuts[i]);
+            }
+          }
+        } catch (_) {}
+
+        final songs = cleanAndDiversifyShelf(
+          candidates,
+          maxPerArtist: 2,
+          maxCount: 14,
+        );
+        if (songs.isEmpty) return null;
+        return PersonalizedShelf(
+          id: 'because_${target.artistKey}',
+          title: 'Because you listen to ${target.artistName}',
+          subtitle: 'Related artists & deep cuts',
+          kind: 'because_artist',
+          songs: songs,
+        );
+      }());
+    }
+
+    // 2. "Mixes & Forgotten Favorites" shelf
+    final forgottenFuture = () async {
+      final forgotten = tasteProfile.forgottenFavoriteSongs;
+      if (forgotten.isEmpty) return null;
+
+      final diverseForgotten = <Song>[];
+      final seenForgottenArtists = <String>{};
+      for (final f in forgotten) {
+        final ak = primaryArtistKey(f.artist);
+        if (ak.isEmpty || seenForgottenArtists.add(ak)) {
+          diverseForgotten.add(f);
+        }
+        if (diverseForgotten.length >= 4) break;
+      }
+      if (diverseForgotten.isEmpty) {
+        diverseForgotten.addAll(forgotten.take(4));
+      }
+
+      final relatedLists = await Future.wait(
+        diverseForgotten.take(2).map(
+              (seed) => getRelatedTracksForRecentSong(
+                seed,
+                gl: primaryConfig.gl,
+                hl: primaryConfig.hl,
+              ),
+            ),
+      );
+
+      final blended = <Song>[];
+      final maxLen = math.max(
+        diverseForgotten.length,
+        relatedLists.fold<int>(0, (m, l) => l.length > m ? l.length : m),
+      );
+      for (int i = 0; i < maxLen; i++) {
+        if (i < diverseForgotten.length) {
+          blended.add(diverseForgotten[i]);
+        }
+        for (final rel in relatedLists) {
+          if (i < rel.length) {
+            final cand = rel[i];
+            final lastPlay = tasteProfile.lastPlayedAt[cand.id];
+            if (lastPlay == null ||
+                refNow.difference(lastPlay) >= const Duration(days: 14)) {
+              blended.add(cand);
+            }
+          }
+        }
+      }
+
+      final songs = cleanAndDiversifyShelf(
+        blended,
+        maxPerArtist: 2,
+        maxCount: 14,
+        deprioritizeQuickPicks: false,
+      );
+      if (songs.isEmpty) return null;
+      return PersonalizedShelf(
+        id: 'forgotten_favorites',
+        title: 'Mixes & Forgotten Favorites',
+        subtitle: 'Rediscover favorites & similar tracks',
+        kind: 'forgotten_favorites',
+        songs: songs,
+      );
+    }();
+
+    // 3. "Fresh in [Selected Language / Top Genre]" shelf (strictly language-gated)
+    final targetGenre = tasteProfile.hasHistory && tasteProfile.topGenres.isNotEmpty
+        ? tasteProfile.dominantGenre
+        : (mood != 'All' ? mood : 'Pop');
+    final freshFuture = () async {
+      final rawFresh = <Song>[];
+      try {
+        final langsToQuery = effectiveLangs.take(2).toList();
+        final perLangResults = await Future.wait(
+          langsToQuery.map((lang) async {
+            final config = getLanguageConfig(
+              lang,
+              allSelectedLanguages: effectiveLangs,
+            );
+            final genreTracksFuture = getGenreTracks(
+              lang,
+              targetGenre,
+              gl: config.gl,
+              hl: config.hl,
+            );
+            final newTracksFuture = InnerTubeService.search(
+              '$lang new $targetGenre songs',
+              filter: SearchFilter.songs,
+              gl: config.gl,
+              hl: config.hl,
+            )
+                .then(
+                  (r) => r.songs
+                      .where((s) => _isEligibleTrackForConfig(s, config))
+                      .toList(),
+                )
+                .catchError((_) => const <Song>[]);
+            final res = await Future.wait([genreTracksFuture, newTracksFuture]);
+            return [...res[1], ...res[0]];
+          }),
+        );
+
+        final maxL =
+            perLangResults.fold<int>(0, (m, l) => l.length > m ? l.length : m);
+        for (int i = 0; i < maxL; i++) {
+          for (final l in perLangResults) {
+            if (i < l.length) rawFresh.add(l[i]);
+          }
+        }
+      } catch (_) {}
+
+      // Rank candidates to match preferred energy/genre and preferred artists
+      final freshScored = <Song, double>{};
+      for (final s in rawFresh) {
+        if (s.isPodcast || !isSingleSong(s)) continue;
+        if (tasteProfile.skippedSongIds.contains(s.id)) continue;
+        double score = 30.0;
+        final genre = inferGenre(s);
+        if (genre == targetGenre) {
+          score += 20.0;
+        } else if (tasteProfile.weightedGenreScores.containsKey(genre)) {
+          score += 10.0;
+        }
+        final artistKey = primaryArtistKey(s.artist);
+        final artistAff = artistKey.isNotEmpty
+            ? (tasteProfile.artistAffinities[artistKey] ?? 0.0)
+            : 0.0;
+        if (artistAff > 0.0) {
+          score += (artistAff * 3.0).clamp(0.0, 22.0);
+        }
+        if (!tasteProfile.listenedSongIds.contains(s.id)) {
+          score += 12.0;
+        }
+        if (quickPickIds.contains(s.id)) {
+          score -= 15.0;
+        }
+        if (_hasVersionMarker(s.title)) {
+          score -= 8.0;
+        }
+        freshScored[s] = score;
+      }
+
+      final sortedFresh = freshScored.keys.toList()
+        ..sort((a, b) => freshScored[b]!.compareTo(freshScored[a]!));
+
+      final songs = cleanAndDiversifyShelf(
+        sortedFresh,
+        maxPerArtist: 2,
+        maxCount: 14,
+      );
+      if (songs.isEmpty) return null;
+      final shelfTitle = tasteProfile.hasHistory
+          ? 'Fresh in $primaryLang $targetGenre'
+          : 'Fresh in $primaryLang';
+      return PersonalizedShelf(
+        id: 'fresh_${primaryLang.toLowerCase()}_${targetGenre.toLowerCase()}',
+        title: shelfTitle,
+        subtitle: 'Matched to your listening energy',
+        kind: 'fresh_language_genre',
+        songs: songs,
+      );
+    }();
+
+    final results = await Future.wait<PersonalizedShelf?>([
+      ...artistSeedTasks,
+      forgottenFuture,
+      freshFuture,
+    ]);
+
+    final shelves = results.whereType<PersonalizedShelf>().take(4).toList();
+    if (shelves.isNotEmpty) {
+      _prunePersonalizedShelvesCache(DateTime.now());
+      _personalizedShelvesCache.remove(cacheKey);
+      while (_personalizedShelvesCache.length >=
+          maxPersonalizedShelvesCacheEntries) {
+        _personalizedShelvesCache
+            .remove(_personalizedShelvesCache.keys.first);
+      }
+      _personalizedShelvesCache[cacheKey] = (
+        shelves: List<PersonalizedShelf>.unmodifiable(shelves),
+        cachedAt: DateTime.now(),
+      );
+    }
+
+    return shelves;
   }
 
   /// Fetches strictly podcast shows and episodes respecting selected languages as baseline.
@@ -1716,24 +2522,40 @@ class RecommendationService {
     return (shows: staleDisk.shows, episodes: staleDisk.episodes);
   }
 
-  /// Sequences a balanced autoplay queue from [candidates] seeded by [seedSong],
-  /// mixing both related-artist and same-artist tracks while deduplicating against
-  /// session history and preventing back-to-back same-artist flooding.
+  /// Sequences a balanced autoplay queue from [candidates] seeded by [seedSong]
+  /// (and optional [sessionSeeds]), deduplicating against session/24h history and
+  /// enforcing a minimum 3-track spacing between tracks by the same artist.
   @visibleForTesting
   static List<Song> buildAutoplayMix({
     required Song seedSong,
     required List<Song> candidates,
+    List<Song> sessionSeeds = const [],
+    List<String> recentArtists = const [],
     Set<String> excludeIds = const {},
     Set<String> excludeNormalizedKeys = const {},
+    Set<String> skippedIds = const {},
+    int minArtistSpacing = 3,
     int limit = 15,
   }) {
     final seedArtist = primaryArtistKey(seedSong.artist);
     final seedNorm = normalizeTrackKey(seedSong.title);
-    final seenIds = <String>{seedSong.id, ...excludeIds};
+    final seenIds = <String>{
+      seedSong.id,
+      ...sessionSeeds.map((s) => s.id),
+      ...excludeIds,
+      ...skippedIds,
+    };
     final seenSignatures = <String>{
       if (seedNorm.isNotEmpty)
         (seedArtist.isNotEmpty ? '$seedNorm|$seedArtist' : seedNorm),
+      for (final s in sessionSeeds)
+        if (normalizeTrackKey(s.title).isNotEmpty) _normalizedSongSignature(s),
       ...excludeNormalizedKeys,
+    };
+    final seenVersionTitles = <String>{
+      if (seedNorm.isNotEmpty) seedNorm,
+      for (final s in sessionSeeds)
+        if (normalizeTrackKey(s.title).isNotEmpty) normalizeTrackKey(s.title),
     };
 
     final sameArtistPool = <Song>[];
@@ -1747,9 +2569,15 @@ class RecommendationService {
       final normTitle = normalizeTrackKey(s.title);
       final artistKey = primaryArtistKey(s.artist);
       if (seedNorm.isNotEmpty && normTitle == seedNorm) continue;
+      if (normTitle.isNotEmpty &&
+          _hasVersionMarker(s.title) &&
+          seenVersionTitles.contains(normTitle)) {
+        continue;
+      }
 
       final sig = artistKey.isNotEmpty ? '$normTitle|$artistKey' : normTitle;
       if (normTitle.isNotEmpty && !seenSignatures.add(sig)) continue;
+      if (normTitle.isNotEmpty) seenVersionTitles.add(normTitle);
 
       final cleanedArtist = InnerTubeService.cleanArtistText(s.artist);
       final cleanSong = (cleanedArtist.isNotEmpty && cleanedArtist != s.artist)
@@ -1765,17 +2593,45 @@ class RecommendationService {
       }
     }
 
-    // Mix related-artist and same-artist tracks while avoiding back-to-back same artist
+    // Track last index where each artist appeared.
+    // Recent tail artists sit at negative indices (-1 is immediate predecessor).
+    final lastArtistIndex = <String, int>{};
+    if (recentArtists.isNotEmpty) {
+      final tail = recentArtists.length > minArtistSpacing
+          ? recentArtists.sublist(recentArtists.length - minArtistSpacing)
+          : recentArtists;
+      for (int i = 0; i < tail.length; i++) {
+        final ak = primaryArtistKey(tail[i]);
+        if (ak.isNotEmpty) {
+          lastArtistIndex[ak] = i - tail.length;
+        }
+      }
+    }
+    if (seedArtist.isNotEmpty) {
+      lastArtistIndex.putIfAbsent(seedArtist, () => -1);
+    }
+
     final mixed = <Song>[];
-    var lastArtist = seedArtist;
     final usedIndicesSame = <int>{};
     final usedIndicesRelated = <int>{};
 
-    Song? pickNextFrom(List<Song> pool, Set<int> used, {required bool avoidLastArtist}) {
+    bool passesSpacing(String artistKey, int currentPos, int requiredGap) {
+      if (artistKey.isEmpty || requiredGap <= 0) return true;
+      final prev = lastArtistIndex[artistKey];
+      if (prev == null) return true;
+      return (currentPos - prev) > requiredGap;
+    }
+
+    Song? pickNextFrom(
+      List<Song> pool,
+      Set<int> used,
+      int currentPos,
+      int requiredGap,
+    ) {
       for (int i = 0; i < pool.length; i++) {
         if (used.contains(i)) continue;
         final ak = primaryArtistKey(pool[i].artist);
-        if (!avoidLastArtist || ak.isEmpty || ak != lastArtist) {
+        if (passesSpacing(ak, currentPos, requiredGap)) {
           used.add(i);
           return pool[i];
         }
@@ -1783,76 +2639,201 @@ class RecommendationService {
       return null;
     }
 
-    // Desired cadence: related -> same -> related -> related -> same ...
-    final preferRelatedPattern = [true, false, true, true, false, true, true, false];
+    final preferRelatedPattern = [true, true, true, false, true, true, false];
     int step = 0;
     while (mixed.length < limit &&
         (usedIndicesRelated.length < relatedArtistPool.length ||
             usedIndicesSame.length < sameArtistPool.length)) {
+      final currentPos = mixed.length;
       final preferRelated = step < preferRelatedPattern.length
           ? preferRelatedPattern[step]
-          : (step % 3 != 1);
+          : (step % 4 != 3);
       step++;
 
       Song? next;
+      // Strictly enforce minArtistSpacing (3 tracks between same artist) first
       if (preferRelated) {
-        next = pickNextFrom(relatedArtistPool, usedIndicesRelated, avoidLastArtist: true) ??
-            pickNextFrom(sameArtistPool, usedIndicesSame, avoidLastArtist: true) ??
-            pickNextFrom(relatedArtistPool, usedIndicesRelated, avoidLastArtist: false) ??
-            pickNextFrom(sameArtistPool, usedIndicesSame, avoidLastArtist: false);
+        next = pickNextFrom(
+                relatedArtistPool, usedIndicesRelated, currentPos, minArtistSpacing) ??
+            pickNextFrom(
+                sameArtistPool, usedIndicesSame, currentPos, minArtistSpacing);
       } else {
-        next = pickNextFrom(sameArtistPool, usedIndicesSame, avoidLastArtist: true) ??
-            pickNextFrom(relatedArtistPool, usedIndicesRelated, avoidLastArtist: true) ??
-            pickNextFrom(sameArtistPool, usedIndicesSame, avoidLastArtist: false) ??
-            pickNextFrom(relatedArtistPool, usedIndicesRelated, avoidLastArtist: false);
+        next = pickNextFrom(
+                sameArtistPool, usedIndicesSame, currentPos, minArtistSpacing) ??
+            pickNextFrom(
+                relatedArtistPool, usedIndicesRelated, currentPos, minArtistSpacing);
+      }
+
+      // Only relax spacing below minArtistSpacing if fewer than 3 tracks have been found
+      // and the pool lacks enough distinct artists to satisfy full spacing.
+      if (next == null && mixed.length < 3) {
+        for (int gap = minArtistSpacing - 1; gap >= 1 && next == null; gap--) {
+          next = pickNextFrom(relatedArtistPool, usedIndicesRelated, currentPos, gap) ??
+              pickNextFrom(sameArtistPool, usedIndicesSame, currentPos, gap);
+        }
       }
 
       if (next == null) break;
       mixed.add(next);
-      lastArtist = primaryArtistKey(next.artist);
+      final ak = primaryArtistKey(next.artist);
+      if (ak.isNotEmpty) {
+        lastArtistIndex[ak] = currentPos;
+      }
     }
 
     return mixed;
   }
 
-  /// Fetches smart autoplay recommendations seeded from [seedSong] (matching its vibe/language
-  /// without stripping unselected languages the user chose to play).
+  /// Fetches smart autoplay recommendations using a sliding session context
+  /// (last 3-5 non-skipped tracks weighted toward [seedSong] + long-term liked taste),
+  /// deduplicating against session history & tracks played in the last 24 hours.
   static Future<List<Song>> getAutoplayRecommendations(
     Song seedSong, {
+    List<Song> sessionSeeds = const [],
+    List<String> recentArtists = const [],
     Set<String> excludeIds = const {},
     Set<String> excludeNormalizedKeys = const {},
+    DateTime? now,
     int limit = 15,
   }) async {
     if (seedSong.isPodcast) return const [];
+    final refNow = now ?? DateTime.now();
+    final tasteProfile = getUserTasteProfile(now: refNow);
 
-    final candidates = <Song>[];
-    try {
-      final related = await InnerTubeService.getRelatedSongs(seedSong.id);
-      candidates.addAll(related);
-    } catch (_) {}
-
-    if (candidates.length < 6) {
-      try {
-        final cleanArtist = InnerTubeService.cleanArtistText(seedSong.artist);
-        final genre = inferGenre(seedSong);
-        final query = (cleanArtist.isNotEmpty &&
-                cleanArtist.toLowerCase() != 'unknown' &&
-                cleanArtist.toLowerCase() != 'unknown artist')
-            ? '$cleanArtist ${genre != 'Pop' ? genre : ''} songs'.trim()
-            : '$genre hits songs';
-        final searchRes = await InnerTubeService.search(
-          query,
-          filter: SearchFilter.songs,
-        );
-        candidates.addAll(searchRes.songs);
-      } catch (_) {}
+    // Build sliding session seed window: active seed first, followed by up to 4 prior non-skipped tracks
+    final orderedSeeds = <Song>[seedSong];
+    final seenSeedIds = <String>{seedSong.id};
+    final seenSeedArtists = <String>{
+      if (primaryArtistKey(seedSong.artist).isNotEmpty)
+        primaryArtistKey(seedSong.artist),
+    };
+    for (final s in sessionSeeds.reversed) {
+      if (s.isPodcast || tasteProfile.skippedSongIds.contains(s.id)) continue;
+      if (seenSeedIds.add(s.id)) {
+        orderedSeeds.add(s);
+      }
+      if (orderedSeeds.length >= 5) break;
     }
+
+    // Add up to 1 long-term liked anchor seed when distinct from active session seeds
+    Song? longTermLikedAnchor;
+    for (final liked in DatabaseService.getLikedSongs()) {
+      if (liked.isPodcast) continue;
+      if (seenSeedIds.contains(liked.id)) continue;
+      final ak = primaryArtistKey(liked.artist);
+      if (ak.isNotEmpty && seenSeedArtists.contains(ak)) continue;
+      longTermLikedAnchor = liked;
+      break;
+    }
+
+    // Build weighted seed fetch tasks (active track gets weight 1.0, sliding history decays)
+    final weightedSources = <({Song song, double weight})>[
+      (song: seedSong, weight: 1.0),
+    ];
+    final extraDistinctSeeds = <Song>[];
+    final fetchedArtists = <String>{
+      if (primaryArtistKey(seedSong.artist).isNotEmpty)
+        primaryArtistKey(seedSong.artist),
+    };
+    for (int i = 1; i < orderedSeeds.length; i++) {
+      final cand = orderedSeeds[i];
+      final ak = primaryArtistKey(cand.artist);
+      if (ak.isEmpty || fetchedArtists.add(ak)) {
+        extraDistinctSeeds.add(cand);
+        final w = i == 1 ? 0.65 : (i == 2 ? 0.45 : 0.30);
+        weightedSources.add((song: cand, weight: w));
+      }
+      if (extraDistinctSeeds.length >= 3) break;
+    }
+    if (longTermLikedAnchor != null) {
+      weightedSources.add((song: longTermLikedAnchor, weight: 0.25));
+    }
+
+    final primaryFetchFuture = () async {
+      final list = <Song>[];
+      try {
+        list.addAll(await InnerTubeService.getRelatedSongs(seedSong.id));
+      } catch (_) {}
+      if (list.length < 6) {
+        try {
+          final cleanArtist = InnerTubeService.cleanArtistText(seedSong.artist);
+          final genre = inferGenre(seedSong);
+          final query = (cleanArtist.isNotEmpty &&
+                  cleanArtist.toLowerCase() != 'unknown' &&
+                  cleanArtist.toLowerCase() != 'unknown artist')
+              ? '$cleanArtist ${genre != 'Pop' ? genre : ''} songs'.trim()
+              : '$genre hits songs';
+          final searchRes = await InnerTubeService.search(
+            query,
+            filter: SearchFilter.songs,
+          );
+          list.addAll(searchRes.songs);
+        } catch (_) {}
+      }
+      return list;
+    }();
+
+    final secondaryFutures = weightedSources.skip(1).map((entry) async {
+      try {
+        final mix = await InnerTubeService.getWatchNextMix(entry.song.id);
+        return mix.songs;
+      } catch (_) {
+        return const <Song>[];
+      }
+    }).toList();
+
+    final primaryResults = await primaryFetchFuture;
+    final secondaryResults = await Future.wait(secondaryFutures);
+    final allBatches = <List<Song>>[primaryResults, ...secondaryResults];
+
+    // Score candidates by weighted seed trajectory + overlap + long-term artist affinity
+    final candidateMap = <String, Song>{};
+    final candidateScores = <String, double>{};
+    for (int bIdx = 0; bIdx < allBatches.length; bIdx++) {
+      final weight = weightedSources[bIdx].weight;
+      final batch = allBatches[bIdx];
+      for (int pos = 0; pos < batch.length; pos++) {
+        final s = batch[pos];
+        if (s.isPodcast || !isSingleSong(s)) continue;
+        candidateMap.putIfAbsent(s.id, () => s);
+        final rankBonus = (1.0 - (pos * 0.03)).clamp(0.3, 1.0);
+        candidateScores[s.id] =
+            (candidateScores[s.id] ?? 0.0) + (weight * 25.0 * rankBonus);
+      }
+    }
+
+    for (final entry in candidateMap.entries) {
+      final ak = primaryArtistKey(entry.value.artist);
+      if (ak.isNotEmpty) {
+        final artistAff = tasteProfile.artistAffinities[ak] ?? 0.0;
+        candidateScores[entry.key] =
+            (candidateScores[entry.key] ?? 0.0) + (artistAff * 1.8).clamp(-15.0, 14.0);
+      }
+      if (_hasVersionMarker(entry.value.title)) {
+        candidateScores[entry.key] = (candidateScores[entry.key] ?? 0.0) - 6.0;
+      }
+    }
+
+    final sortedCandidates = candidateMap.values.toList()
+      ..sort((a, b) =>
+          (candidateScores[b.id] ?? 0.0).compareTo(candidateScores[a.id] ?? 0.0));
+
+    // Exclude anything played within the last 24 hours + skipped tracks
+    const dayWindow = Duration(hours: 24);
+    final recent24hIds = <String>{
+      for (final e in tasteProfile.lastPlayedAt.entries)
+        if (refNow.difference(e.value) < dayWindow) e.key,
+    };
 
     return buildAutoplayMix(
       seedSong: seedSong,
-      candidates: candidates,
-      excludeIds: excludeIds,
+      candidates: sortedCandidates,
+      sessionSeeds: orderedSeeds.skip(1).toList(),
+      recentArtists: recentArtists,
+      excludeIds: {...excludeIds, ...recent24hIds},
       excludeNormalizedKeys: excludeNormalizedKeys,
+      skippedIds: tasteProfile.skippedSongIds,
+      minArtistSpacing: 3,
       limit: limit,
     );
   }

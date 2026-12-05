@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:cached_network_image/cached_network_image.dart';
@@ -5,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../../models/song.dart';
 import '../../providers/playback_provider.dart';
 import '../../providers/library_provider.dart';
+import '../../services/database_service.dart';
 import '../../utils/thumbnail_utils.dart';
 
 class SongTile extends StatelessWidget {
@@ -17,6 +19,7 @@ class SongTile extends StatelessWidget {
   final VoidCallback? onRemoveFromPlaylist;
   final String? badgeLabel;
   final bool badgeHighlighted;
+  final bool recordSearchSelection;
 
   const SongTile({
     super.key,
@@ -29,6 +32,7 @@ class SongTile extends StatelessWidget {
     this.onRemoveFromPlaylist,
     this.badgeLabel,
     this.badgeHighlighted = false,
+    this.recordSearchSelection = false,
   });
 
   @override
@@ -281,6 +285,9 @@ class SongTile extends StatelessWidget {
           ),
           onTap: onTap ??
               () {
+                if (recordSearchSelection && !song.isPodcast) {
+                  unawaited(DatabaseService.recordSearchSelection(song));
+                }
                 context.read<PlaybackProvider>().playSong(
                       song,
                       contextQueue: contextQueue,

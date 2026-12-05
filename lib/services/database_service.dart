@@ -82,6 +82,84 @@ class PlayLogEntry {
       );
 }
 
+class TasteSignalEntry {
+  final String sessionKey;
+  final String songId;
+  final String title;
+  final String artist;
+  final String? artistId;
+  final String thumbnailUrl;
+  final int trackDurationSeconds;
+  final int listenedSeconds;
+  final String signalType; // 'play', 'skip', 'search_select'
+  final bool completed;
+  final bool isEarlySkip;
+  final bool isPodcast;
+  final DateTime timestamp;
+
+  const TasteSignalEntry({
+    required this.sessionKey,
+    required this.songId,
+    required this.title,
+    required this.artist,
+    this.artistId,
+    required this.thumbnailUrl,
+    required this.trackDurationSeconds,
+    required this.listenedSeconds,
+    required this.signalType,
+    this.completed = false,
+    this.isEarlySkip = false,
+    this.isPodcast = false,
+    required this.timestamp,
+  });
+
+  Song toSong() => Song(
+        id: songId,
+        title: title,
+        artist: artist,
+        artistId: artistId,
+        duration: trackDurationSeconds,
+        thumbnailUrl: thumbnailUrl,
+        isPodcast: isPodcast,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'sessionKey': sessionKey,
+        'songId': songId,
+        'title': title,
+        'artist': artist,
+        'artistId': artistId,
+        'thumbnailUrl': thumbnailUrl,
+        'trackDurationSeconds': trackDurationSeconds,
+        'listenedSeconds': listenedSeconds,
+        'signalType': signalType,
+        'completed': completed,
+        'isEarlySkip': isEarlySkip,
+        'isPodcast': isPodcast,
+        'timestampMs': timestamp.millisecondsSinceEpoch,
+      };
+
+  factory TasteSignalEntry.fromJson(Map<String, dynamic> json) =>
+      TasteSignalEntry(
+        sessionKey: (json['sessionKey'] ?? '').toString(),
+        songId: (json['songId'] ?? '').toString(),
+        title: (json['title'] ?? 'Unknown Track').toString(),
+        artist: (json['artist'] ?? 'Unknown Artist').toString(),
+        artistId: json['artistId'] as String?,
+        thumbnailUrl: (json['thumbnailUrl'] ?? '').toString(),
+        trackDurationSeconds:
+            (json['trackDurationSeconds'] as num?)?.toInt() ?? 0,
+        listenedSeconds: (json['listenedSeconds'] as num?)?.toInt() ?? 0,
+        signalType: (json['signalType'] ?? 'play').toString(),
+        completed: json['completed'] == true || json['completed'] == 1,
+        isEarlySkip: json['isEarlySkip'] == true || json['isEarlySkip'] == 1,
+        isPodcast: json['isPodcast'] == true || json['isPodcast'] == 1,
+        timestamp: DateTime.fromMillisecondsSinceEpoch(
+          (json['timestampMs'] as num?)?.toInt() ?? 0,
+        ),
+      );
+}
+
 class FormattedSplitPlaytime {
   final String primaryValue;
   final String primaryUnit;
@@ -121,6 +199,8 @@ class DatabaseService {
   static const String _backgroundPlaybackKey = 'melody_background_playback_enabled';
   static const String _dailyListeningSecondsKey = 'melody_daily_listening_seconds';
   static const String _playLogsFallbackKey = 'melody_play_logs_v1';
+  static const String _tasteSignalsFallbackKey = 'melody_taste_signals_v1';
+  static const String _likedTimestampsKey = 'melody_liked_timestamps_v1';
   static const String _downloadedTracksKey = 'melody_downloaded_tracks_v1';
   static const String _feedCacheVersion = 'v4';
 
@@ -129,6 +209,7 @@ class DatabaseService {
   static String _feedCacheTasteVersionKey(String cacheKey) => 'melody_feed_cache_taste_${_feedCacheVersion}_$cacheKey';
   static String _browseCacheKey(String cacheKey) => 'melody_browse_cache_${_feedCacheVersion}_$cacheKey';
   static String _browseCacheTimestampKey(String cacheKey) => 'melody_browse_cache_ts_${_feedCacheVersion}_$cacheKey';
+  static String _shelvesCacheKey(String cacheKey) => 'melody_shelves_cache_${_feedCacheVersion}_$cacheKey';
   static String _podcastCacheKey(String langKey) => 'melody_podcast_cache_${_feedCacheVersion}_$langKey';
   static String _podcastCacheTimestampKey(String langKey) => 'melody_podcast_cache_ts_${_feedCacheVersion}_$langKey';
 
@@ -143,12 +224,14 @@ class DatabaseService {
   static SharedPreferences? _prefs;
   static Database? _db;
   static List<PlayLogEntry> _recentPlayLogsCache = const [];
+  static List<TasteSignalEntry> _tasteSignalsCache = const [];
 
   @visibleForTesting
   static void setDatabaseForTesting(Database? db) {
     _db = db;
     if (db == null) {
       _recentPlayLogsCache = const [];
+      _tasteSignalsCache = const [];
     }
   }
 
@@ -157,6 +240,7 @@ class DatabaseService {
     _prefs = prefs;
     if (prefs == null) {
       _recentPlayLogsCache = const [];
+      _tasteSignalsCache = const [];
     }
     musicLanguagesNotifier.value = getMusicLanguages();
   }
@@ -172,7 +256,7 @@ class DatabaseService {
 
         _db = await openDatabase(
           path,
-          version: 2,
+          version: 3,
           onCreate: (db, version) async {
             await _createTables(db);
           },
@@ -195,6 +279,7 @@ class DatabaseService {
     }
 
     await _refreshPlayLogsCache();
+    await _refreshTasteSignalsCache();
 
     try {
       final bgEnabled = await getBackgroundPlaybackEnabled();
@@ -209,9 +294,12 @@ class DatabaseService {
     try {
       final keys = _prefs?.getKeys() ?? <String>{};
       for (final key in keys) {
-        if (key.startsWith('melody_feed_cache_') &&
-            !key.startsWith('melody_feed_cache_${_feedCacheVersion}_') &&
-            !key.startsWith('melody_feed_cache_ts_${_feedCacheVersion}_')) {
+        if ((key.startsWith('melody_feed_cache_') &&
+                !key.startsWith('melody_feed_cache_${_feedCacheVersion}_') &&
+                !key.startsWith('melody_feed_cache_ts_${_feedCacheVersion}_') &&
+                !key.startsWith('melody_feed_cache_taste_${_feedCacheVersion}_')) ||
+            (key.startsWith('melody_shelves_cache_') &&
+                !key.startsWith('melody_shelves_cache_${_feedCacheVersion}_'))) {
           await _prefs?.remove(key);
         }
       }
@@ -255,6 +343,28 @@ class DatabaseService {
     await db.execute('''
       CREATE INDEX IF NOT EXISTS idx_listening_logs_played_at
       ON listening_logs (played_at_ms DESC)
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS taste_signals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_key TEXT UNIQUE,
+        song_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        artist TEXT NOT NULL,
+        artist_id TEXT,
+        thumbnail_url TEXT,
+        track_duration_seconds INTEGER NOT NULL DEFAULT 0,
+        listened_seconds INTEGER NOT NULL DEFAULT 0,
+        signal_type TEXT NOT NULL,
+        completed INTEGER NOT NULL DEFAULT 0,
+        is_early_skip INTEGER NOT NULL DEFAULT 0,
+        is_podcast INTEGER NOT NULL DEFAULT 0,
+        timestamp_ms INTEGER NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_taste_signals_ts
+      ON taste_signals (timestamp_ms DESC)
     ''');
   }
 
@@ -406,16 +516,46 @@ class DatabaseService {
     return raw.map((str) => Song.fromJson(jsonDecode(str))).toList();
   }
 
-  static Future<void> toggleLike(Song song) async {
+  static Map<String, int> _readLikedTimestampsMap() {
+    final raw = _prefs?.getString(_likedTimestampsKey);
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        final out = <String, int>{};
+        for (final entry in decoded.entries) {
+          final ms = (entry.value as num?)?.toInt();
+          if (ms != null && ms > 0) {
+            out[entry.key.toString()] = ms;
+          }
+        }
+        return out;
+      }
+    } catch (_) {}
+    return {};
+  }
+
+  static Map<String, DateTime> getLikedTimestamps() {
+    final map = _readLikedTimestampsMap();
+    return map.map(
+      (id, ms) => MapEntry(id, DateTime.fromMillisecondsSinceEpoch(ms)),
+    );
+  }
+
+  static Future<void> toggleLike(Song song, {DateTime? timestamp}) async {
     final list = getLikedSongs();
+    final likedTs = _readLikedTimestampsMap();
     final index = list.indexWhere((s) => s.id == song.id);
     if (index >= 0) {
       list.removeAt(index);
+      likedTs.remove(song.id);
     } else {
       list.insert(0, song);
+      likedTs[song.id] = (timestamp ?? DateTime.now()).millisecondsSinceEpoch;
     }
     final raw = list.map((s) => jsonEncode(s.toJson())).toList();
     await _prefs?.setStringList(_favoritesKey, raw);
+    await _prefs?.setString(_likedTimestampsKey, jsonEncode(likedTs));
     _tasteVersion++;
   }
 
@@ -780,6 +920,184 @@ class DatabaseService {
     return getRecentPlayLogs(limit: limit);
   }
 
+  static List<TasteSignalEntry> _readFallbackTasteSignals() {
+    final raw = _prefs?.getString(_tasteSignalsFallbackKey);
+    if (raw == null || raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded
+            .whereType<Map>()
+            .map((item) =>
+                TasteSignalEntry.fromJson(Map<String, dynamic>.from(item)))
+            .where((entry) => entry.songId.isNotEmpty)
+            .toList();
+      }
+    } catch (_) {}
+    return const [];
+  }
+
+  static Future<void> _refreshTasteSignalsCache({int limit = 400}) async {
+    if (_db != null) {
+      try {
+        final rows = await _db!.query(
+          'taste_signals',
+          orderBy: 'timestamp_ms DESC, id DESC',
+          limit: limit,
+        );
+        _tasteSignalsCache = List.unmodifiable(
+          rows
+              .map(
+                (r) => TasteSignalEntry(
+                  sessionKey: (r['session_key'] ?? '').toString(),
+                  songId: (r['song_id'] ?? '').toString(),
+                  title: (r['title'] ?? 'Unknown Track').toString(),
+                  artist: (r['artist'] ?? 'Unknown Artist').toString(),
+                  artistId: r['artist_id'] as String?,
+                  thumbnailUrl: (r['thumbnail_url'] ?? '').toString(),
+                  trackDurationSeconds:
+                      (r['track_duration_seconds'] as num?)?.toInt() ?? 0,
+                  listenedSeconds:
+                      (r['listened_seconds'] as num?)?.toInt() ?? 0,
+                  signalType: (r['signal_type'] ?? 'play').toString(),
+                  completed: (r['completed'] as num?)?.toInt() == 1,
+                  isEarlySkip: (r['is_early_skip'] as num?)?.toInt() == 1,
+                  isPodcast: (r['is_podcast'] as num?)?.toInt() == 1,
+                  timestamp: DateTime.fromMillisecondsSinceEpoch(
+                    (r['timestamp_ms'] as num?)?.toInt() ?? 0,
+                  ),
+                ),
+              )
+              .where((entry) => entry.songId.isNotEmpty)
+              .toList(),
+        );
+        return;
+      } catch (e) {
+        debugPrint('DatabaseService: Error reading taste_signals: $e');
+      }
+    }
+    _tasteSignalsCache = List.unmodifiable(_readFallbackTasteSignals());
+  }
+
+  /// Returns recent playback & skip taste signals synchronously from cache.
+  static List<TasteSignalEntry> getTasteSignals({int limit = 400}) {
+    if (_tasteSignalsCache.length <= limit) {
+      return _tasteSignalsCache;
+    }
+    return List.unmodifiable(_tasteSignalsCache.take(limit));
+  }
+
+  /// Records a weighted playback, early-skip, or manual search-selection signal
+  /// for taste scoring without altering playtime stats.
+  static Future<void> recordTrackPlaybackSignal({
+    required Song song,
+    required int listenedSeconds,
+    int? trackDurationSeconds,
+    bool completed = false,
+    bool isEarlySkip = false,
+    bool isManualSearchSelection = false,
+    String? sessionKey,
+    DateTime? timestamp,
+    bool bumpTasteVersion = true,
+  }) async {
+    if (song.id.isEmpty) return;
+    final now = timestamp ?? DateTime.now();
+    final effectiveDuration = (trackDurationSeconds != null && trackDurationSeconds > 0)
+        ? trackDurationSeconds
+        : song.duration;
+    final safeListened = listenedSeconds < 0 ? 0 : listenedSeconds;
+    final String signalType = isManualSearchSelection
+        ? 'search_select'
+        : (isEarlySkip ? 'skip' : 'play');
+    final resolvedKey = (sessionKey != null && sessionKey.trim().isNotEmpty)
+        ? sessionKey.trim()
+        : '${signalType}_${now.microsecondsSinceEpoch}_${song.id}';
+
+    final entry = TasteSignalEntry(
+      sessionKey: resolvedKey,
+      songId: song.id,
+      title: song.title,
+      artist: song.artist,
+      artistId: song.artistId,
+      thumbnailUrl: song.thumbnailUrl,
+      trackDurationSeconds: effectiveDuration,
+      listenedSeconds: safeListened,
+      signalType: signalType,
+      completed: completed,
+      isEarlySkip: isEarlySkip,
+      isPodcast: song.isPodcast,
+      timestamp: now,
+    );
+
+    if (bumpTasteVersion) {
+      _tasteVersion++;
+    }
+
+    if (_db != null) {
+      try {
+        await _db!.insert(
+          'taste_signals',
+          {
+            'session_key': entry.sessionKey,
+            'song_id': entry.songId,
+            'title': entry.title,
+            'artist': entry.artist,
+            'artist_id': entry.artistId,
+            'thumbnail_url': entry.thumbnailUrl,
+            'track_duration_seconds': entry.trackDurationSeconds,
+            'listened_seconds': entry.listenedSeconds,
+            'signal_type': entry.signalType,
+            'completed': entry.completed ? 1 : 0,
+            'is_early_skip': entry.isEarlySkip ? 1 : 0,
+            'is_podcast': entry.isPodcast ? 1 : 0,
+            'timestamp_ms': now.millisecondsSinceEpoch,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+        await _db!.rawDelete(
+          '''
+          DELETE FROM taste_signals
+          WHERE id NOT IN (
+            SELECT id FROM taste_signals ORDER BY timestamp_ms DESC, id DESC LIMIT 400
+          )
+          ''',
+        );
+        await _refreshTasteSignalsCache();
+        return;
+      } catch (e) {
+        debugPrint('DatabaseService: Error writing taste_signals: $e');
+      }
+    }
+
+    final list = List<TasteSignalEntry>.from(_readFallbackTasteSignals());
+    list.removeWhere((e) => e.sessionKey == resolvedKey);
+    list.insert(0, entry);
+    if (list.length > 250) {
+      list.removeRange(250, list.length);
+    }
+    _tasteSignalsCache = List.unmodifiable(list);
+    await _prefs?.setString(
+      _tasteSignalsFallbackKey,
+      jsonEncode(list.map((e) => e.toJson()).toList()),
+    );
+  }
+
+  /// Records a manual search result selection (+2.0 taste boost).
+  static Future<void> recordSearchSelection(
+    Song song, {
+    DateTime? timestamp,
+  }) async {
+    if (song.isPodcast) return;
+    await recordTrackPlaybackSignal(
+      song: song,
+      listenedSeconds: 0,
+      trackDurationSeconds: song.duration,
+      isManualSearchSelection: true,
+      timestamp: timestamp,
+      bumpTasteVersion: true,
+    );
+  }
+
   /// Returns total local listening seconds recorded for today (or [now]).
   static int getTodayListeningSeconds({DateTime? now}) {
     final ref = now ?? DateTime.now();
@@ -940,9 +1258,16 @@ class DatabaseService {
   }
 
   static Future<void> clearHistory() async {
-    await _prefs?.remove(_historyKey);
+    _tasteSignalsCache = const [];
     _tasteVersion++;
+    await _prefs?.remove(_historyKey);
     _historyChangedController.add(null);
+    await _prefs?.remove(_tasteSignalsFallbackKey);
+    if (_db != null) {
+      try {
+        await _db!.delete('taste_signals');
+      } catch (_) {}
+    }
   }
 
   // --- Settings ---
@@ -1112,6 +1437,7 @@ class DatabaseService {
       await _prefs?.remove(_feedCacheTasteVersionKey(cacheKey));
       await _prefs?.remove(_browseCacheKey(cacheKey));
       await _prefs?.remove(_browseCacheTimestampKey(cacheKey));
+      await _prefs?.remove(_shelvesCacheKey(cacheKey));
     } catch (_) {}
   }
 
@@ -1152,18 +1478,51 @@ class DatabaseService {
     } catch (_) {}
   }
 
-  /// Restores all Home feed sections (Quick Picks + Featured & Trending + Albums)
+  /// Reads cached personalized "More For You" shelves for [cacheKey].
+  static List<PersonalizedShelf> getCachedPersonalizedShelves(String cacheKey) {
+    final raw = _prefs?.getString(_shelvesCacheKey(cacheKey));
+    if (raw == null || raw.isEmpty) return [];
+    try {
+      final list = jsonDecode(raw) as List<dynamic>;
+      return list
+          .whereType<Map>()
+          .map((item) => PersonalizedShelf.fromJson(Map<String, dynamic>.from(item)))
+          .where((shelf) => shelf.title.isNotEmpty && shelf.songs.isNotEmpty)
+          .toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  /// Persists personalized "More For You" shelves for [cacheKey].
+  static Future<void> saveCachedPersonalizedShelves(
+    String cacheKey,
+    List<PersonalizedShelf> shelves,
+  ) async {
+    try {
+      final jsonStr = jsonEncode(shelves.map((s) => s.toJson()).toList());
+      await _prefs?.setString(_shelvesCacheKey(cacheKey), jsonStr);
+    } catch (_) {}
+  }
+
+  /// Restores all Home feed sections (Quick Picks + Featured & Trending + Albums + More For You)
   /// synchronously from disk so fresh app launches render in one initial frame.
-  static ({List<Song> songs, List<BrowseMediaItem> browseItems, DateTime? timestamp})
-      getCachedHomeFeed(String cacheKey, {String? browseFallbackKey}) {
+  static ({
+    List<Song> songs,
+    List<BrowseMediaItem> browseItems,
+    List<PersonalizedShelf> personalizedShelves,
+    DateTime? timestamp,
+  }) getCachedHomeFeed(String cacheKey, {String? browseFallbackKey}) {
     final songs = getCachedFeed(cacheKey);
     var browse = getCachedBrowseItems(cacheKey);
     if (browse.isEmpty && browseFallbackKey != null && browseFallbackKey.isNotEmpty) {
       browse = getCachedBrowseItems(browseFallbackKey);
     }
+    final shelves = getCachedPersonalizedShelves(cacheKey);
     return (
       songs: songs,
       browseItems: browse,
+      personalizedShelves: shelves,
       timestamp: getCachedFeedTimestamp(cacheKey),
     );
   }
@@ -1173,6 +1532,7 @@ class DatabaseService {
     String cacheKey, {
     required List<Song> songs,
     required List<BrowseMediaItem> browseItems,
+    List<PersonalizedShelf> personalizedShelves = const [],
     String? browseFallbackKey,
   }) async {
     await Future.wait([
@@ -1182,6 +1542,8 @@ class DatabaseService {
           browseFallbackKey != null &&
           browseFallbackKey.isNotEmpty)
         saveCachedBrowseItems(browseFallbackKey, browseItems),
+      if (personalizedShelves.isNotEmpty)
+        saveCachedPersonalizedShelves(cacheKey, personalizedShelves),
     ]);
   }
 

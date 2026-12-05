@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
@@ -6,6 +7,7 @@ import '../../models/search_result.dart';
 import '../../models/song.dart';
 import '../../providers/playback_provider.dart';
 import '../../providers/search_provider.dart';
+import '../../services/database_service.dart';
 import '../../utils/thumbnail_utils.dart';
 import '../../widgets/skeleton_loaders.dart';
 import '../components/album_card.dart';
@@ -501,6 +503,7 @@ class _SearchScreenState extends State<SearchScreen> {
           ...results.songs.map((s) => SongTile(
                 song: s,
                 contextQueue: results.songs,
+                recordSearchSelection: true,
               )),
         ],
 
@@ -522,6 +525,7 @@ class _SearchScreenState extends State<SearchScreen> {
           ...results.videos.map((s) => SongTile(
                 song: s,
                 contextQueue: results.videos,
+                recordSearchSelection: true,
               )),
         ],
 
@@ -696,6 +700,9 @@ class _SearchScreenState extends State<SearchScreen> {
         if (playback.currentSong?.id == topResult.id) {
           playback.togglePlayPause();
         } else {
+          if (!topResult.isPodcast) {
+            unawaited(DatabaseService.recordSearchSelection(topResult));
+          }
           playback.playSong(topResult);
         }
       };

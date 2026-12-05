@@ -29,6 +29,7 @@ class _HomeScreenState extends State<HomeScreen> {
   final ScrollController _scrollController = ScrollController();
   List<Song> _quickPicks = [];
   List<BrowseMediaItem> _browseItems = [];
+  List<PersonalizedShelf> _personalizedShelves = [];
   List<BrowseMediaItem> _podcastShows = [];
   List<Song> _podcastEpisodes = [];
   bool _isLoading = true;
@@ -85,6 +86,7 @@ class _HomeScreenState extends State<HomeScreen> {
     if (sanitizedSongs.isNotEmpty) {
       _quickPicks = sanitizedSongs;
       _browseItems = cached.browseItems;
+      _personalizedShelves = cached.personalizedShelves;
       _isLoading = false;
       _hasError = false;
     }
@@ -98,6 +100,7 @@ class _HomeScreenState extends State<HomeScreen> {
         setState(() {
           _isLoading = true;
           _browseItems = [];
+          _personalizedShelves = [];
           _podcastShows = [];
           _podcastEpisodes = [];
         });
@@ -175,17 +178,23 @@ class _HomeScreenState extends State<HomeScreen> {
     );
     final cachedSongs = InnerTubeService.sanitizeSongs(cached.songs);
     final cachedBrowse = cached.browseItems;
+    final cachedShelves = cached.personalizedShelves;
     final hasWarmCache = cachedSongs.isNotEmpty && !isUserRefresh;
 
     if (hasWarmCache) {
       if (mounted && requestToken == _feedRequestToken) {
-        final needsInitialRestore =
-            _isLoading || _quickPicks.isEmpty || _browseItems.isEmpty;
+        final needsInitialRestore = _isLoading ||
+            _quickPicks.isEmpty ||
+            _browseItems.isEmpty ||
+            (_personalizedShelves.isEmpty && cachedShelves.isNotEmpty);
         if (needsInitialRestore) {
           setState(() {
             _quickPicks = cachedSongs;
             if (cachedBrowse.isNotEmpty) {
               _browseItems = cachedBrowse;
+            }
+            if (cachedShelves.isNotEmpty) {
+              _personalizedShelves = cachedShelves;
             }
             _isLoading = false;
             _hasError = false;
@@ -213,7 +222,7 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     }
 
-    // 2. Fetch Quick Picks + Featured & Albums concurrently via Future.wait
+    // 2. Fetch Quick Picks + Featured & Albums + Personalized Shelves concurrently
     final Song? activeSong =
         mounted ? context.read<PlaybackProvider>().currentSong : null;
     try {
@@ -237,20 +246,31 @@ class _HomeScreenState extends State<HomeScreen> {
           const Duration(seconds: 8),
           onTimeout: () => cachedBrowse,
         ),
+        RecommendationService.getMoreForYouShelves(
+          languages: activeLangs,
+          mood: mood,
+          excludeQuickPicks: cachedSongs,
+          forceRefresh: isUserRefresh || cachedShelves.isEmpty,
+        ).timeout(
+          const Duration(seconds: 10),
+          onTimeout: () => cachedShelves,
+        ),
       ]);
 
       if (!mounted || requestToken != _feedRequestToken) return;
 
       final songs = results[0] as List<Song>;
       final browse = results[1] as List<BrowseMediaItem>;
+      final shelves = results[2] as List<PersonalizedShelf>;
 
       // Persist all Home sections together atomically to disk cache
-      if (songs.isNotEmpty || browse.isNotEmpty) {
+      if (songs.isNotEmpty || browse.isNotEmpty || shelves.isNotEmpty) {
         unawaited(
           DatabaseService.saveCachedHomeFeed(
             cacheKey,
             songs: songs,
             browseItems: browse,
+            personalizedShelves: shelves,
             browseFallbackKey: browseFallbackKey,
           ),
         );
@@ -274,6 +294,9 @@ class _HomeScreenState extends State<HomeScreen> {
           }
           if (browse.isNotEmpty) {
             _browseItems = browse;
+          }
+          if (shelves.isNotEmpty) {
+            _personalizedShelves = shelves;
           }
           _isLoading = false;
         });
@@ -484,20 +507,30 @@ class _HomeScreenState extends State<HomeScreen> {
               const SizedBox(height: 12),
               _buildBrowseShelf(albumItems),
             ],
-            if (_quickPicks.length > quickPickPool.length) ...[
+            if (_personalizedShelves.isNotEmpty ||
+                _quickPicks.length > quickPickPool.length) ...[
               const SizedBox(height: 22),
               _buildSectionTitle(
                 'More For You',
                 theme,
                 colorScheme,
               ),
-              const SizedBox(height: 8),
-              ..._quickPicks.skip(quickPickPool.length).map(
-                    (song) => SongTile(
-                      song: song,
-                      contextQueue: _quickPicks,
+              if (_personalizedShelves.isNotEmpty) ...[
+                for (final shelf in _personalizedShelves) ...[
+                  const SizedBox(height: 16),
+                  _buildPersonalizedShelfHeader(shelf, theme, colorScheme),
+                  const SizedBox(height: 10),
+                  _buildPersonalizedSongShelf(shelf),
+                ],
+              ] else ...[
+                const SizedBox(height: 8),
+                ..._quickPicks.skip(quickPickPool.length).map(
+                      (song) => SongTile(
+                        song: song,
+                        contextQueue: _quickPicks,
+                      ),
                     ),
-                  ),
+              ],
             ],
           ],
         );
@@ -710,6 +743,75 @@ class _HomeScreenState extends State<HomeScreen> {
           letterSpacing: -0.3,
           color: colorScheme.onSurface,
         ),
+      ),
+    );
+  }
+
+  Widget _buildPersonalizedShelfHeader(
+    PersonalizedShelf shelf,
+    ThemeData theme,
+    ColorScheme colorScheme,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16.0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            shelf.title,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.titleMedium?.copyWith(
+              fontSize: 16.5,
+              fontWeight: FontWeight.w700,
+              letterSpacing: -0.2,
+              color: colorScheme.onSurface,
+            ),
+          ),
+          if (shelf.subtitle != null && shelf.subtitle!.isNotEmpty) ...[
+            const SizedBox(height: 2),
+            Text(
+              shelf.subtitle!,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                fontSize: 12.5,
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPersonalizedSongShelf(PersonalizedShelf shelf) {
+    final shelfHeight =
+        138.0 + 14.0 + MediaQuery.textScalerOf(context).scale(44.0);
+    return SizedBox(
+      height: shelfHeight,
+      child: ListView.builder(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.only(left: 16.0, right: 4.0),
+        itemCount: shelf.songs.length,
+        itemBuilder: (context, index) {
+          final song = shelf.songs[index];
+          return MediaCard(
+            size: 138,
+            title: song.title,
+            subtitle: song.artist,
+            imageUrl: song.thumbnailUrl,
+            fallbackIcon: Icons.music_note_rounded,
+            onTap: () {
+              context.read<PlaybackProvider>().playSong(
+                    song,
+                    contextQueue: shelf.songs,
+                    startIndex: index,
+                  );
+            },
+          );
+        },
       ),
     );
   }

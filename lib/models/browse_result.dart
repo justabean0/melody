@@ -408,3 +408,41 @@ class BrowseMediaItem {
       );
 }
 
+class PersonalizedShelf {
+  final String id;
+  final String title;
+  final String? subtitle;
+  final String kind;
+  final List<Song> songs;
+
+  const PersonalizedShelf({
+    required this.id,
+    required this.title,
+    this.subtitle,
+    required this.kind,
+    this.songs = const [],
+  });
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'subtitle': subtitle,
+        'kind': kind,
+        'songs': songs.map((s) => s.toJson()).toList(),
+      };
+
+  factory PersonalizedShelf.fromJson(Map<String, dynamic> json) =>
+      PersonalizedShelf(
+        id: json['id'] as String? ?? '',
+        title: json['title'] as String? ?? '',
+        subtitle: json['subtitle'] as String?,
+        kind: json['kind'] as String? ?? 'personalized',
+        songs: (json['songs'] as List<dynamic>?)
+                ?.whereType<Map>()
+                .map((s) => Song.fromJson(Map<String, dynamic>.from(s)))
+                .toList() ??
+            const [],
+      );
+}
+
+

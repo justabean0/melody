@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -41,6 +42,16 @@ class MelodyAudioService {
   final Set<String> _autoplayQueuedIds = {};
   final Set<String> _sessionPlayedIds = {};
   final Set<String> _sessionPlayedNormalizedKeys = {};
+  final Set<String> _sessionSkippedIds = {};
+  final List<Song> _sessionNonSkippedTracks = [];
+  Song? _lastCompletedTrack;
+  bool _currentTrackWasAutoplay = false;
+  bool _currentTrackCompleted = false;
+  int _currentTrackListenedMs = 0;
+  bool _recorded50PctForCurrentTrack = false;
+  bool _recorded80PctForCurrentTrack = false;
+  bool _suppressAutoplayScheduleOnce = false;
+  static const int _targetAutoplayAheadCount = 5;
   bool _autoplayClearedByUser = false;
   bool _isDisposed = false;
   Future<List<Song>>? _inflightAutoplayFuture;
@@ -85,6 +96,23 @@ class MelodyAudioService {
     Set<String> excludeIds,
     Set<String> excludeNormalizedKeys,
   })? autoplayFetcherOverride;
+
+  /// Optional test override for session-aware autoplay recommendation resolution.
+  @visibleForTesting
+  Future<List<Song>> Function(
+    Song seedSong, {
+    List<Song> sessionSeeds,
+    List<String> recentArtists,
+    Set<String> excludeIds,
+    Set<String> excludeNormalizedKeys,
+  })? sessionAutoplayFetcherOverride;
+
+  @visibleForTesting
+  Song? get lastCompletedTrackForTesting => _lastCompletedTrack;
+
+  @visibleForTesting
+  List<Song> get sessionNonSkippedTracksForTesting =>
+      List.unmodifiable(_sessionNonSkippedTracks);
 
   /// Returns true if [songId] was explicitly queued by the user.
   bool isUserQueued(String songId) => _userQueuedIds.contains(songId);
@@ -435,6 +463,7 @@ class MelodyAudioService {
         _position = pos;
         _emitPositionChange(pos);
         _maybeTriggerProgressPrewarm(pos);
+        _maybeRecordPlaybackMilestone(pos);
       }
     });
 
@@ -562,6 +591,7 @@ class MelodyAudioService {
   }
 
   Future<void> playSong(Song song, {List<Song>? contextQueue, int? startIndex}) async {
+    _finalizeOutgoingTrackTelemetry();
     AntiBotService.recordPlay(videoId: song.id);
     _isPausedByUser = false;
     _needsStreamRecovery = false;
@@ -590,6 +620,7 @@ class MelodyAudioService {
 
   Future<void> playQueue(List<Song> queue, {int startIndex = 0}) async {
     if (queue.isEmpty) return;
+    _finalizeOutgoingTrackTelemetry();
     _isPausedByUser = false;
     _needsStreamRecovery = false;
     _recoveryAttempts = 0;
@@ -608,8 +639,91 @@ class MelodyAudioService {
     final deltaMs = (pos - _lastTrackedPosition).inMilliseconds;
     if (deltaMs > 0 && deltaMs <= maxDeltaMs) {
       _pendingListeningMs += deltaMs;
+      _currentTrackListenedMs += deltaMs;
     }
     _lastTrackedPosition = pos;
+  }
+
+  void _maybeRecordPlaybackMilestone(Duration pos) {
+    final song = _currentSong;
+    if (song == null || song.isPodcast) return;
+    final effDurSec = _duration.inSeconds > 0 ? _duration.inSeconds : song.duration;
+    if (effDurSec <= 0) return;
+    final listenedSec = math.max(_currentTrackListenedMs ~/ 1000, pos.inSeconds);
+    final ratio = listenedSec / effDurSec;
+
+    if (!_recorded80PctForCurrentTrack && ratio >= 0.80) {
+      _recorded80PctForCurrentTrack = true;
+      _recorded50PctForCurrentTrack = true;
+      _lastCompletedTrack = song;
+      _recordNonSkippedSessionTrack(song);
+      unawaited(
+        DatabaseService.recordTrackPlaybackSignal(
+          song: song,
+          listenedSeconds: listenedSec,
+          trackDurationSeconds: effDurSec,
+          completed: true,
+          sessionKey: _activeSessionKey,
+          bumpTasteVersion: true,
+        ),
+      );
+    } else if (!_recorded50PctForCurrentTrack && ratio >= 0.50) {
+      _recorded50PctForCurrentTrack = true;
+      _recordNonSkippedSessionTrack(song);
+      unawaited(
+        DatabaseService.recordTrackPlaybackSignal(
+          song: song,
+          listenedSeconds: listenedSec,
+          trackDurationSeconds: effDurSec,
+          completed: false,
+          sessionKey: _activeSessionKey,
+          bumpTasteVersion: true,
+        ),
+      );
+    }
+  }
+
+  void _finalizeOutgoingTrackTelemetry() {
+    final outgoing = _currentSong;
+    if (outgoing == null || outgoing.isPodcast || _currentTrackCompleted) return;
+    if (!_hasHadPlaybackProgress &&
+        _currentTrackListenedMs <= 0 &&
+        _position <= Duration.zero) {
+      return;
+    }
+    final listenedSec = math.max(_currentTrackListenedMs ~/ 1000, _position.inSeconds);
+    final effDurSec = _duration.inSeconds > 0 ? _duration.inSeconds : outgoing.duration;
+    final isEarlySkip =
+        listenedSec < 20 || (effDurSec > 0 && (listenedSec / effDurSec) < 0.25);
+    if (isEarlySkip) {
+      _recordSkippedSessionTrack(outgoing);
+      unawaited(
+        DatabaseService.recordTrackPlaybackSignal(
+          song: outgoing,
+          listenedSeconds: listenedSec,
+          trackDurationSeconds: effDurSec,
+          isEarlySkip: true,
+          sessionKey: _activeSessionKey,
+          bumpTasteVersion: true,
+        ),
+      );
+    } else {
+      final completed80 = effDurSec > 0 && (listenedSec / effDurSec) >= 0.80;
+      if (completed80) {
+        _lastCompletedTrack = outgoing;
+      }
+      _recordNonSkippedSessionTrack(outgoing);
+      unawaited(
+        DatabaseService.recordTrackPlaybackSignal(
+          song: outgoing,
+          listenedSeconds: listenedSec,
+          trackDurationSeconds: effDurSec,
+          completed: completed80,
+          sessionKey: _activeSessionKey,
+          bumpTasteVersion: true,
+        ),
+      );
+    }
   }
 
   /// Flushes accumulated listening seconds immediately to persistent daily/monthly stats.
@@ -662,9 +776,26 @@ class MelodyAudioService {
     _activeSessionSong = _currentSong;
     _activeSessionKey =
         'plog_${DateTime.now().microsecondsSinceEpoch}_${_currentSong!.id}';
+    _currentTrackWasAutoplay = _autoplayQueuedIds.contains(_currentSong!.id);
+    _currentTrackCompleted = false;
+    _currentTrackListenedMs = 0;
+    _recorded50PctForCurrentTrack = false;
+    _recorded80PctForCurrentTrack = false;
     _recordSessionPlayed(_currentSong!);
+    _recordNonSkippedSessionTrack(_currentSong!);
     _userQueuedIds.remove(_currentSong!.id);
     _autoplayQueuedIds.remove(_currentSong!.id);
+    if (!_currentSong!.isPodcast) {
+      unawaited(
+        DatabaseService.recordTrackPlaybackSignal(
+          song: _currentSong!,
+          listenedSeconds: 0,
+          trackDurationSeconds: _currentSong!.duration,
+          sessionKey: _activeSessionKey,
+          bumpTasteVersion: false,
+        ),
+      );
+    }
 
     // 2. Immediately reset position and initialize duration to current song metadata
     _position = Duration.zero;
@@ -872,13 +1003,55 @@ class MelodyAudioService {
     }
   }
 
+  void _recordNonSkippedSessionTrack(Song song) {
+    if (song.isPodcast || _sessionSkippedIds.contains(song.id)) return;
+    _sessionNonSkippedTracks.removeWhere((s) => s.id == song.id);
+    _sessionNonSkippedTracks.add(song);
+    if (_sessionNonSkippedTracks.length > 20) {
+      _sessionNonSkippedTracks.removeAt(0);
+    }
+  }
+
+  void _recordSkippedSessionTrack(Song song) {
+    _sessionSkippedIds.add(song.id);
+    if (_sessionSkippedIds.length > 100) {
+      _sessionSkippedIds.remove(_sessionSkippedIds.first);
+    }
+    _sessionNonSkippedTracks.removeWhere((s) => s.id == song.id);
+  }
+
+  Set<String> _recent24hPlayedIds() {
+    final now = DateTime.now();
+    const dayWindow = Duration(hours: 24);
+    final recent = <String>{};
+    for (final sig in DatabaseService.getTasteSignals(limit: 400)) {
+      if (sig.signalType == 'play' &&
+          !sig.isEarlySkip &&
+          now.difference(sig.timestamp) < dayWindow) {
+        recent.add(sig.songId);
+      }
+    }
+    for (final log in DatabaseService.getRecentPlayLogs(limit: 50)) {
+      if (now.difference(log.playedAt) < dayWindow) {
+        recent.add(log.songId);
+      }
+    }
+    return recent;
+  }
+
   void _scheduleAutoplayPrefetchIfNeeded(Song seed, int opToken) {
+    if (_suppressAutoplayScheduleOnce) {
+      _suppressAutoplayScheduleOnce = false;
+      return;
+    }
     if (_isDisposed || _isPausedByUser || seed.isPodcast || _autoplayClearedByUser) {
       return;
     }
     if (_loopMode == MelodyLoopMode.one) return;
-    // Prefetch when on the last or second-to-last item in queue
-    if (_currentIndex < _queue.length - 2) return;
+    final remainingUpcoming =
+        _currentIndex >= 0 ? (_queue.length - 1 - _currentIndex) : 0;
+    // Proactive replenishment when remaining unplayed tracks drop to <= 2
+    if (remainingUpcoming > 2) return;
     unawaited(_prefetchAutoplayRecommendations(seed, opToken));
   }
 
@@ -886,33 +1059,69 @@ class MelodyAudioService {
     Song seed,
     int opToken, {
     bool forceWhenEmpty = false,
+    Set<String> extraExcludeIds = const {},
+    bool bypassInflight = false,
   }) async {
     if (_isDisposed || seed.isPodcast) return const [];
     if (!forceWhenEmpty && _autoplayClearedByUser) return const [];
 
+    final upcomingAutoplayCount = _currentIndex >= 0
+        ? _queue
+            .skip(_currentIndex + 1)
+            .where((s) => _autoplayQueuedIds.contains(s.id))
+            .length
+        : 0;
+    final neededCount = _targetAutoplayAheadCount - upcomingAutoplayCount;
+    if (!forceWhenEmpty && !bypassInflight && neededCount <= 0) {
+      return const [];
+    }
+
     final excludeIds = <String>{
       ..._sessionPlayedIds,
+      ..._sessionSkippedIds,
       ..._queue.map((s) => s.id),
+      ..._recent24hPlayedIds(),
+      ...extraExcludeIds,
     };
     final excludeNormalized = Set<String>.from(_sessionPlayedNormalizedKeys);
+    final slidingSeeds = _sessionNonSkippedTracks.length > 5
+        ? _sessionNonSkippedTracks.sublist(_sessionNonSkippedTracks.length - 5)
+        : List<Song>.from(_sessionNonSkippedTracks);
+    final recentArtists = _queue
+        .skip(math.max(0, _queue.length - 3))
+        .map((s) => s.artist)
+        .toList();
 
     Future<List<Song>> future;
-    if (_inflightAutoplayFuture != null && _inflightAutoplaySeedId == seed.id) {
+    if (!bypassInflight &&
+        _inflightAutoplayFuture != null &&
+        _inflightAutoplaySeedId == seed.id) {
       future = _inflightAutoplayFuture!;
     } else {
       _inflightAutoplaySeedId = seed.id;
-      final fetcher = autoplayFetcherOverride;
-      future = fetcher != null
-          ? fetcher(
+      final sessionFetcher = sessionAutoplayFetcherOverride;
+      final legacyFetcher = autoplayFetcherOverride;
+      future = sessionFetcher != null
+          ? sessionFetcher(
               seed,
+              sessionSeeds: slidingSeeds,
+              recentArtists: recentArtists,
               excludeIds: excludeIds,
               excludeNormalizedKeys: excludeNormalized,
             )
-          : RecommendationService.getAutoplayRecommendations(
-              seed,
-              excludeIds: excludeIds,
-              excludeNormalizedKeys: excludeNormalized,
-            );
+          : (legacyFetcher != null
+              ? legacyFetcher(
+                  seed,
+                  excludeIds: excludeIds,
+                  excludeNormalizedKeys: excludeNormalized,
+                )
+              : RecommendationService.getAutoplayRecommendations(
+                  seed,
+                  sessionSeeds: slidingSeeds,
+                  recentArtists: recentArtists,
+                  excludeIds: excludeIds,
+                  excludeNormalizedKeys: excludeNormalized,
+                ));
       _inflightAutoplayFuture = future;
     }
 
@@ -922,18 +1131,28 @@ class MelodyAudioService {
         _inflightAutoplayFuture = null;
         _inflightAutoplaySeedId = null;
       }
-      if (_isDisposed ||
-          _isPausedByUser ||
-          opToken != _playOperationToken ||
-          _currentSong?.id != seed.id) {
+      if (_isDisposed || _isPausedByUser || opToken != _playOperationToken) {
         return const [];
       }
       if (!forceWhenEmpty && _autoplayClearedByUser) return const [];
 
+      final currentUpcomingAutoplay = _currentIndex >= 0
+          ? _queue
+              .skip(_currentIndex + 1)
+              .where((s) => _autoplayQueuedIds.contains(s.id))
+              .length
+          : 0;
+      final maxToAdd = math.max(0, _targetAutoplayAheadCount - currentUpcomingAutoplay);
+      if (maxToAdd == 0) return const [];
+
       final existingIds = _queue.map((s) => s.id).toSet();
       final appended = <Song>[];
       for (final r in recs) {
-        if (existingIds.add(r.id) && !_sessionPlayedIds.contains(r.id)) {
+        if (appended.length >= maxToAdd) break;
+        if (existingIds.add(r.id) &&
+            !_sessionPlayedIds.contains(r.id) &&
+            !_sessionSkippedIds.contains(r.id) &&
+            !extraExcludeIds.contains(r.id)) {
           _queue.add(r);
           _autoplayQueuedIds.add(r.id);
           appended.add(r);
@@ -975,7 +1194,7 @@ class MelodyAudioService {
     }
 
     if (hasNext) {
-      await playNext();
+      await _advanceToNextOnTrackEnd();
     } else {
       _isPlaying = false;
       _updateNotification();
@@ -985,15 +1204,45 @@ class MelodyAudioService {
     }
   }
 
+  Future<void> _advanceToNextOnTrackEnd() async {
+    if (hasNext) {
+      _currentIndex++;
+      await _playCurrent();
+    }
+  }
+
+  void _markCurrentTrackCompleted() {
+    final song = _currentSong;
+    _currentTrackCompleted = true;
+    if (song == null || song.isPodcast) return;
+    _lastCompletedTrack = song;
+    _recordNonSkippedSessionTrack(song);
+    final effDurSec = _duration.inSeconds > 0 ? _duration.inSeconds : song.duration;
+    final listenedSec = effDurSec > 0
+        ? effDurSec
+        : math.max(_currentTrackListenedMs ~/ 1000, _position.inSeconds);
+    unawaited(
+      DatabaseService.recordTrackPlaybackSignal(
+        song: song,
+        listenedSeconds: listenedSec,
+        trackDurationSeconds: effDurSec,
+        completed: true,
+        sessionKey: _activeSessionKey,
+        bumpTasteVersion: true,
+      ),
+    );
+  }
+
   /// Exposes track-end handling for deterministic unit tests.
   @visibleForTesting
   Future<void> handleTrackEndedForTesting() async {
+    _markCurrentTrackCompleted();
     if (_loopMode == MelodyLoopMode.one) {
       await seek(Duration.zero);
       return;
     }
     if (hasNext) {
-      await playNext();
+      await _advanceToNextOnTrackEnd();
       return;
     }
     if (_loopMode == MelodyLoopMode.all && _queue.isNotEmpty) {
@@ -1006,7 +1255,15 @@ class MelodyAudioService {
 
   /// Seeds a song/queue state synchronously for unit tests without invoking ExoPlayer.
   @visibleForTesting
-  void seedQueueForTesting(List<Song> songs, {int currentIndex = 0}) {
+  void seedQueueForTesting(
+    List<Song> songs, {
+    int currentIndex = 0,
+    Set<String> autoplayQueuedIds = const {},
+    Set<String> userQueuedIds = const {},
+    Song? lastCompletedTrack,
+    bool currentTrackWasAutoplay = false,
+    List<Song> sessionNonSkippedTracks = const [],
+  }) {
     _cancelStartupStallWatchdog();
     _startupStallRetriedForCurrentTrack = false;
     _hasHadPlaybackProgress = false;
@@ -1015,8 +1272,22 @@ class MelodyAudioService {
     _queue
       ..clear()
       ..addAll(songs);
-    _userQueuedIds.clear();
-    _autoplayQueuedIds.clear();
+    _userQueuedIds
+      ..clear()
+      ..addAll(userQueuedIds);
+    _autoplayQueuedIds
+      ..clear()
+      ..addAll(autoplayQueuedIds);
+    _sessionSkippedIds.clear();
+    _sessionNonSkippedTracks
+      ..clear()
+      ..addAll(sessionNonSkippedTracks);
+    _lastCompletedTrack = lastCompletedTrack;
+    _currentTrackWasAutoplay = currentTrackWasAutoplay;
+    _currentTrackCompleted = false;
+    _currentTrackListenedMs = 0;
+    _recorded50PctForCurrentTrack = false;
+    _recorded80PctForCurrentTrack = false;
     _autoplayClearedByUser = false;
     _isPausedByUser = false;
     if (_queue.isEmpty) {
@@ -1027,7 +1298,12 @@ class MelodyAudioService {
       _currentIndex = currentIndex.clamp(0, _queue.length - 1);
       _currentSong = _queue[_currentIndex];
       _duration = Duration(seconds: _currentSong!.duration);
+      if (autoplayQueuedIds.contains(_currentSong!.id)) {
+        _currentTrackWasAutoplay = true;
+        _autoplayQueuedIds.remove(_currentSong!.id);
+      }
       _recordSessionPlayed(_currentSong!);
+      _recordNonSkippedSessionTrack(_currentSong!);
     }
     _position = Duration.zero;
     _emitPositionChange(Duration.zero);
@@ -1138,6 +1414,7 @@ class MelodyAudioService {
 
     _recoveryAttempts = 0;
     _lastRecoveryPosition = Duration.zero;
+    _markCurrentTrackCompleted();
 
     if (_loopMode == MelodyLoopMode.one) {
       seek(Duration.zero);
@@ -1145,7 +1422,7 @@ class MelodyAudioService {
         LogService.error('Loop one play error: $e', tag: 'AudioPlayer');
       }));
     } else if (hasNext) {
-      playNext();
+      unawaited(_advanceToNextOnTrackEnd());
     } else if (_loopMode == MelodyLoopMode.all && _queue.isNotEmpty) {
       _currentIndex = 0;
       _playCurrent();
@@ -1157,7 +1434,126 @@ class MelodyAudioService {
   bool get hasNext => _currentIndex + 1 < _queue.length;
   bool get hasPrev => _currentIndex > 0;
 
+  Future<void> _handleEarlyAutoplaySkip(Song skippedTrack) async {
+    final droppedAutoplayIds = <String>{};
+    if (_currentIndex >= 0 && _currentIndex + 1 < _queue.length) {
+      final keptUpcoming = <Song>[];
+      for (int i = _currentIndex + 1; i < _queue.length; i++) {
+        final item = _queue[i];
+        if (_autoplayQueuedIds.contains(item.id) &&
+            !_userQueuedIds.contains(item.id)) {
+          _autoplayQueuedIds.remove(item.id);
+          droppedAutoplayIds.add(item.id);
+        } else {
+          keptUpcoming.add(item);
+        }
+      }
+      _queue.removeRange(_currentIndex + 1, _queue.length);
+      _queue.addAll(keptUpcoming);
+    }
+
+    _inflightAutoplayFuture = null;
+    _inflightAutoplaySeedId = null;
+
+    final reseedTrack = _lastCompletedTrack ??
+        (_sessionNonSkippedTracks.isNotEmpty
+            ? _sessionNonSkippedTracks.last
+            : skippedTrack);
+
+    if (hasNext) {
+      _currentIndex++;
+      _suppressAutoplayScheduleOnce = true;
+      await _playCurrent();
+      _suppressAutoplayScheduleOnce = false;
+      if (!_isDisposed && !_isPausedByUser) {
+        await _prefetchAutoplayRecommendations(
+          reseedTrack,
+          _playOperationToken,
+          forceWhenEmpty: true,
+          extraExcludeIds: droppedAutoplayIds,
+          bypassInflight: true,
+        );
+        _triggerNextTrackPrefetch();
+      }
+      return;
+    }
+
+    final opToken = _playOperationToken;
+    await _prefetchAutoplayRecommendations(
+      reseedTrack,
+      opToken,
+      forceWhenEmpty: true,
+      extraExcludeIds: droppedAutoplayIds,
+      bypassInflight: true,
+    );
+    if (_isDisposed || opToken != _playOperationToken) return;
+    if (hasNext) {
+      _currentIndex++;
+      _suppressAutoplayScheduleOnce = true;
+      await _playCurrent();
+      _suppressAutoplayScheduleOnce = false;
+      _triggerNextTrackPrefetch();
+    } else {
+      unawaited(_saveCurrentSession());
+      _emitStateChange();
+    }
+  }
+
   Future<void> playNext() async {
+    final outgoing = _currentSong;
+    final wasAutoplay = _currentTrackWasAutoplay;
+    final alreadyCompleted = _currentTrackCompleted;
+    final listenedSec = math.max(_currentTrackListenedMs ~/ 1000, _position.inSeconds);
+    final effDurSec = outgoing != null
+        ? (_duration.inSeconds > 0 ? _duration.inSeconds : outgoing.duration)
+        : 0;
+    final isUnder20s = listenedSec < 20;
+    final isEarlySkip = outgoing != null &&
+        !outgoing.isPodcast &&
+        !alreadyCompleted &&
+        (isUnder20s || (effDurSec > 0 && (listenedSec / effDurSec) < 0.25));
+
+    if (outgoing != null && !outgoing.isPodcast && !alreadyCompleted) {
+      if (isEarlySkip) {
+        _recordSkippedSessionTrack(outgoing);
+        unawaited(
+          DatabaseService.recordTrackPlaybackSignal(
+            song: outgoing,
+            listenedSeconds: listenedSec,
+            trackDurationSeconds: effDurSec,
+            isEarlySkip: true,
+            sessionKey: _activeSessionKey,
+            bumpTasteVersion: true,
+          ),
+        );
+      } else {
+        final completed80 = effDurSec > 0 && (listenedSec / effDurSec) >= 0.80;
+        if (completed80) {
+          _lastCompletedTrack = outgoing;
+        }
+        _recordNonSkippedSessionTrack(outgoing);
+        unawaited(
+          DatabaseService.recordTrackPlaybackSignal(
+            song: outgoing,
+            listenedSeconds: listenedSec,
+            trackDurationSeconds: effDurSec,
+            completed: completed80,
+            sessionKey: _activeSessionKey,
+            bumpTasteVersion: true,
+          ),
+        );
+      }
+    }
+
+    if (outgoing != null &&
+        wasAutoplay &&
+        isUnder20s &&
+        !alreadyCompleted &&
+        !outgoing.isPodcast) {
+      await _handleEarlyAutoplaySkip(outgoing);
+      return;
+    }
+
     if (hasNext) {
       _currentIndex++;
       await _playCurrent();
@@ -1524,6 +1920,11 @@ class MelodyAudioService {
       }
     } else if (index == _currentIndex + 1) {
       _triggerNextTrackPrefetch();
+    }
+    if (_currentSong != null &&
+        !_currentSong!.isPodcast &&
+        !_autoplayClearedByUser) {
+      _scheduleAutoplayPrefetchIfNeeded(_currentSong!, _playOperationToken);
     }
     unawaited(_saveCurrentSession());
     _stateChangeController.add(null);
