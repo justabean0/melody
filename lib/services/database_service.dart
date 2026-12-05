@@ -202,6 +202,8 @@ class DatabaseService {
   static const String _tasteSignalsFallbackKey = 'melody_taste_signals_v1';
   static const String _likedTimestampsKey = 'melody_liked_timestamps_v1';
   static const String _downloadedTracksKey = 'melody_downloaded_tracks_v1';
+  static const String _autoBackupEnabledKey = 'melody_auto_backup_enabled';
+  static const String _lastAutoBackupMsKey = 'melody_last_auto_backup_ms';
   static const String _feedCacheVersion = 'v4';
 
   static String _feedCacheKey(String cacheKey) => 'melody_feed_cache_${_feedCacheVersion}_$cacheKey';
@@ -223,6 +225,7 @@ class DatabaseService {
 
   static SharedPreferences? _prefs;
   static Database? _db;
+  static int _playlistIdSeq = 0;
   static List<PlayLogEntry> _recentPlayLogsCache = const [];
   static List<TasteSignalEntry> _tasteSignalsCache = const [];
 
@@ -557,6 +560,44 @@ class DatabaseService {
     await _prefs?.setStringList(_favoritesKey, raw);
     await _prefs?.setString(_likedTimestampsKey, jsonEncode(likedTs));
     _tasteVersion++;
+    _libraryDataChangedController.add(null);
+  }
+
+  /// Safely merges [songs] into Favourite Songs, deduplicating by `song.id`
+  /// without removing or duplicating existing favourites.
+  static Future<({int added, int skippedDuplicates})> mergeLikedSongs(
+    List<Song> songs, {
+    Map<String, DateTime>? timestamps,
+  }) async {
+    final list = getLikedSongs();
+    final likedTs = _readLikedTimestampsMap();
+    final seenIds = list.map((s) => s.id).toSet();
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+
+    var added = 0;
+    var skippedDuplicates = 0;
+    for (final song in songs) {
+      if (song.id.trim().isEmpty) continue;
+      if (seenIds.contains(song.id)) {
+        skippedDuplicates++;
+        continue;
+      }
+      seenIds.add(song.id);
+      list.add(song);
+      final tsMs = timestamps?[song.id]?.millisecondsSinceEpoch;
+      likedTs[song.id] = (tsMs != null && tsMs > 0) ? tsMs : nowMs;
+      added++;
+    }
+
+    if (added > 0) {
+      final raw = list.map((s) => jsonEncode(s.toJson())).toList();
+      await _prefs?.setStringList(_favoritesKey, raw);
+      await _prefs?.setString(_likedTimestampsKey, jsonEncode(likedTs));
+      _tasteVersion++;
+      _libraryDataChangedController.add(null);
+    }
+
+    return (added: added, skippedDuplicates: skippedDuplicates);
   }
 
   static bool isLiked(String songId) {
@@ -573,12 +614,18 @@ class DatabaseService {
   static Future<void> savePlaylists(List<Playlist> playlists) async {
     final raw = playlists.map((p) => jsonEncode(p.toJson())).toList();
     await _prefs?.setStringList(_playlistsKey, raw);
+    _libraryDataChangedController.add(null);
+  }
+
+  static String _nextPlaylistId() {
+    _playlistIdSeq++;
+    return 'pl_${DateTime.now().microsecondsSinceEpoch}_$_playlistIdSeq';
   }
 
   static Future<void> createPlaylist(String title, {String? description}) async {
     final list = getPlaylists();
     final newPlaylist = Playlist(
-      id: 'pl_${DateTime.now().millisecondsSinceEpoch}',
+      id: _nextPlaylistId(),
       title: title,
       author: 'You',
       description: description,
@@ -588,6 +635,135 @@ class DatabaseService {
     );
     list.add(newPlaylist);
     await savePlaylists(list);
+  }
+
+  /// Safely merges imported playlists into the local library without overwriting
+  /// existing playlists or duplicating tracks (deduplicated by `song.id`).
+  static Future<
+      ({
+        int playlistsCreated,
+        int playlistsMerged,
+        int tracksAdded,
+        int skippedDuplicates,
+      })> mergeImportedPlaylists(
+    List<
+            ({
+              String title,
+              String? description,
+              String? author,
+              String? thumbnailUrl,
+              List<Song> songs,
+            })>
+        importedPlaylists,
+  ) async {
+    final existing = getPlaylists();
+    final byNormalizedTitle = <String, int>{};
+    for (var i = 0; i < existing.length; i++) {
+      final key = existing[i].title.trim().toLowerCase();
+      if (key.isNotEmpty) {
+        byNormalizedTitle.putIfAbsent(key, () => i);
+      }
+    }
+
+    var playlistsCreated = 0;
+    var playlistsMerged = 0;
+    var tracksAdded = 0;
+    var skippedDuplicates = 0;
+    var changed = false;
+
+    for (final incoming in importedPlaylists) {
+      final cleanTitle =
+          incoming.title.trim().isEmpty ? 'Imported Playlist' : incoming.title.trim();
+      final normKey = cleanTitle.toLowerCase();
+
+      // Deduplicate within the incoming playlist itself
+      final dedupedIncoming = <Song>[];
+      final incomingSeen = <String>{};
+      for (final song in incoming.songs) {
+        if (song.id.trim().isEmpty) continue;
+        if (!incomingSeen.add(song.id)) {
+          skippedDuplicates++;
+          continue;
+        }
+        dedupedIncoming.add(song);
+      }
+
+      final existingIndex = byNormalizedTitle[normKey];
+      if (existingIndex != null) {
+        final target = existing[existingIndex];
+        final existingIds = target.songs.map((s) => s.id).toSet();
+        final additions = <Song>[];
+        for (final song in dedupedIncoming) {
+          if (existingIds.contains(song.id)) {
+            skippedDuplicates++;
+          } else {
+            existingIds.add(song.id);
+            additions.add(song);
+          }
+        }
+        if (additions.isNotEmpty) {
+          final mergedSongs = List<Song>.from(target.songs)..addAll(additions);
+          final resolvedThumb =
+              (target.thumbnailUrl.isNotEmpty &&
+                      !target.thumbnailUrl.contains('picsum.photos'))
+                  ? target.thumbnailUrl
+                  : (mergedSongs.first.hasRemoteThumbnail
+                      ? mergedSongs.first.thumbnailUrl
+                      : (incoming.thumbnailUrl ?? target.thumbnailUrl));
+          existing[existingIndex] = Playlist(
+            id: target.id,
+            playlistId: target.playlistId,
+            title: target.title,
+            author: target.author ?? incoming.author,
+            description: (target.description != null &&
+                    target.description!.trim().isNotEmpty)
+                ? target.description
+                : incoming.description,
+            thumbnailUrl: resolvedThumb,
+            songCount: mergedSongs.length,
+            songs: mergedSongs,
+          );
+          playlistsMerged++;
+          tracksAdded += additions.length;
+          changed = true;
+        }
+      } else {
+        final resolvedThumb = dedupedIncoming.isNotEmpty &&
+                dedupedIncoming.first.hasRemoteThumbnail
+            ? dedupedIncoming.first.thumbnailUrl
+            : (incoming.thumbnailUrl != null &&
+                    incoming.thumbnailUrl!.trim().isNotEmpty
+                ? incoming.thumbnailUrl!.trim()
+                : 'https://picsum.photos/300/300');
+        final created = Playlist(
+          id: _nextPlaylistId(),
+          title: cleanTitle,
+          author: (incoming.author != null && incoming.author!.trim().isNotEmpty)
+              ? incoming.author!.trim()
+              : 'You',
+          description: incoming.description,
+          thumbnailUrl: resolvedThumb,
+          songCount: dedupedIncoming.length,
+          songs: dedupedIncoming,
+        );
+        existing.add(created);
+        byNormalizedTitle[normKey] = existing.length - 1;
+        playlistsCreated++;
+        tracksAdded += dedupedIncoming.length;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      await savePlaylists(existing);
+    }
+
+    return (
+      playlistsCreated: playlistsCreated,
+      playlistsMerged: playlistsMerged,
+      tracksAdded: tracksAdded,
+      skippedDuplicates: skippedDuplicates,
+    );
   }
 
   static Future<void> addSongToPlaylist(String playlistId, Song song) async {
@@ -637,6 +813,12 @@ class DatabaseService {
     list.removeWhere((p) => p.id == playlistId);
     await savePlaylists(list);
   }
+
+  // --- Library (Playlists & Favourites) Change Stream ---
+  static final StreamController<void> _libraryDataChangedController =
+      StreamController<void>.broadcast();
+  static Stream<void> get onLibraryDataChanged =>
+      _libraryDataChangedController.stream;
 
   // --- History ---
   static final StreamController<void> _historyChangedController = StreamController<void>.broadcast();
@@ -1346,6 +1528,21 @@ class DatabaseService {
       _prefs?.getBool(_autoCheckUpdatesKey) ?? true;
   static Future<void> setAutoCheckUpdates(bool val) async =>
       await _prefs?.setBool(_autoCheckUpdatesKey, val);
+
+  // --- Playlist Backup & Auto-Backup ---
+  static bool getAutoBackupEnabled() =>
+      _prefs?.getBool(_autoBackupEnabledKey) ?? false;
+  static Future<void> setAutoBackupEnabled(bool val) async =>
+      await _prefs?.setBool(_autoBackupEnabledKey, val);
+
+  static DateTime? getLastAutoBackupAt() {
+    final ms = _prefs?.getInt(_lastAutoBackupMsKey);
+    if (ms == null || ms <= 0) return null;
+    return DateTime.fromMillisecondsSinceEpoch(ms);
+  }
+
+  static Future<void> setLastAutoBackupAt(DateTime dt) async =>
+      await _prefs?.setInt(_lastAutoBackupMsKey, dt.millisecondsSinceEpoch);
 
   static int getLastUpdateCheck() =>
       _prefs?.getInt(_lastUpdateCheckKey) ?? 0;

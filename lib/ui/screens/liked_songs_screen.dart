@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../providers/library_provider.dart';
 import '../../providers/playback_provider.dart';
+import '../components/playlist_transfer_dialogs.dart';
 import '../components/song_tile.dart';
 
 class LikedSongsScreen extends StatefulWidget {
@@ -58,7 +59,7 @@ class _LikedSongsScreenState extends State<LikedSongsScreen> {
         actions: [
           if (liked.isNotEmpty)
             Padding(
-              padding: const EdgeInsets.only(right: 12),
+              padding: const EdgeInsets.only(right: 4),
               child: FilledButton.tonalIcon(
                 key: const Key('liked_songs_play_all_button'),
                 icon: const Icon(Icons.play_arrow_rounded, size: 20),
@@ -79,6 +80,32 @@ class _LikedSongsScreenState extends State<LikedSongsScreen> {
                 },
               ),
             ),
+          PopupMenuButton<String>(
+            key: const Key('liked_songs_menu_button'),
+            tooltip: 'Favourite Songs options',
+            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+            onSelected: (value) {
+              if (value == 'export') {
+                PlaylistTransferUi.showExportPlaylistSheet(
+                  context,
+                  playlistTitle: 'Favourite Songs',
+                  songs: liked,
+                );
+              }
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: 'export',
+                child: Row(
+                  children: [
+                    Icon(Icons.file_upload_outlined, size: 20),
+                    SizedBox(width: 12),
+                    Text('Export Playlist'),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ],
       ),
       body: SafeArea(

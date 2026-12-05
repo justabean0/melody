@@ -13,6 +13,7 @@ import 'services/audio_service.dart';
 import 'services/database_service.dart';
 import 'services/download_service.dart';
 import 'services/log_service.dart';
+import 'services/playlist_transfer_service.dart';
 import 'services/stream_resolver_service.dart';
 import 'ui/components/mini_player.dart';
 import 'ui/screens/home_screen.dart';
@@ -64,6 +65,7 @@ void main() async {
   };
 
   await DatabaseService.init();
+  PlaylistTransferService().init();
   await AudioCacheService.init();
   DownloadService().restorePersistedDownloads();
   unawaited(DownloadService().reconcileWithMediaStore());

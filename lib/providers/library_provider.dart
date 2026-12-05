@@ -15,6 +15,7 @@ class LibraryProvider extends ChangeNotifier {
   List<PlayLogEntry> _recentPlayLogs = const [];
   StreamSubscription<void>? _historySubscription;
   StreamSubscription<void>? _listeningStatsSubscription;
+  StreamSubscription<void>? _libraryDataSubscription;
 
   List<Song> get likedSongs => List.unmodifiable(_likedSongs);
   List<Playlist> get playlists => List.unmodifiable(_playlists);
@@ -39,13 +40,24 @@ class LibraryProvider extends ChangeNotifier {
         DatabaseService.onListeningStatsChanged.listen((_) {
       refreshListeningStats();
     });
+    _libraryDataSubscription =
+        DatabaseService.onLibraryDataChanged.listen((_) {
+      refreshLibraryData();
+    });
   }
 
   @override
   void dispose() {
     _historySubscription?.cancel();
     _listeningStatsSubscription?.cancel();
+    _libraryDataSubscription?.cancel();
     super.dispose();
+  }
+
+  void refreshLibraryData() {
+    _likedSongs = DatabaseService.getLikedSongs();
+    _playlists = DatabaseService.getPlaylists();
+    notifyListeners();
   }
 
   void loadAll() {

@@ -11,6 +11,7 @@ import '../../services/database_service.dart';
 import '../../services/download_service.dart';
 import '../../services/local_audio_service.dart';
 import '../../utils/thumbnail_utils.dart';
+import '../components/playlist_transfer_dialogs.dart';
 import '../components/song_tile.dart';
 import 'liked_songs_screen.dart';
 
@@ -286,6 +287,22 @@ class _LibraryScreenState extends State<LibraryScreen>
               ),
             ),
             const SizedBox(width: 8),
+            Tooltip(
+              message: 'Import Playlists',
+              child: FilledButton.tonalIcon(
+                key: const Key('library_import_playlists_button'),
+                onPressed: () =>
+                    PlaylistTransferUi.showImportPlaylistsSheet(context),
+                icon: const Icon(Icons.file_download_outlined, size: 18),
+                label: const Text('Import'),
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  tapTargetSize: MaterialTapTargetSize.padded,
+                ),
+              ),
+            ),
+            const SizedBox(width: 4),
             Semantics(
               label: 'Create new playlist',
               button: true,
@@ -410,6 +427,17 @@ class _LibraryScreenState extends State<LibraryScreen>
                       ),
                     ),
                   ),
+                  IconButton(
+                    key: const Key('favourite_songs_menu_button'),
+                    tooltip: 'Favourite Songs options',
+                    constraints:
+                        const BoxConstraints(minWidth: 48, minHeight: 48),
+                    icon: Icon(
+                      Icons.more_horiz_rounded,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                    onPressed: () => _showFavouriteSongsMenu(context, liked),
+                  ),
                 ],
               ),
             ),
@@ -442,21 +470,40 @@ class _LibraryScreenState extends State<LibraryScreen>
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  'Create one to organize your music',
+                  'Create a new playlist or import from another app',
                   textAlign: TextAlign.center,
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: colorScheme.onSurfaceVariant,
                   ),
                 ),
                 const SizedBox(height: 14),
-                FilledButton.tonalIcon(
-                  icon: const Icon(Icons.add_rounded, size: 18),
-                  label: const Text('Create Playlist'),
-                  style: FilledButton.styleFrom(
-                    minimumSize: const Size(0, 48),
-                    padding: const EdgeInsets.symmetric(horizontal: 18),
-                  ),
-                  onPressed: () => _showCreatePlaylistDialog(context, library),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    FilledButton.tonalIcon(
+                      icon: const Icon(Icons.add_rounded, size: 18),
+                      label: const Text('Create Playlist'),
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size(0, 48),
+                        padding: const EdgeInsets.symmetric(horizontal: 18),
+                      ),
+                      onPressed: () =>
+                          _showCreatePlaylistDialog(context, library),
+                    ),
+                    OutlinedButton.icon(
+                      key: const Key('library_empty_import_playlists_button'),
+                      icon: const Icon(Icons.file_download_outlined, size: 18),
+                      label: const Text('Import Playlists'),
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size(0, 48),
+                        padding: const EdgeInsets.symmetric(horizontal: 18),
+                      ),
+                      onPressed: () =>
+                          PlaylistTransferUi.showImportPlaylistsSheet(context),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -550,6 +597,12 @@ class _LibraryScreenState extends State<LibraryScreen>
                             if (val == 'open') {
                               _showPlaylistDetails(
                                   context, p, playback, library);
+                            } else if (val == 'export') {
+                              PlaylistTransferUi.showExportPlaylistSheet(
+                                context,
+                                playlistTitle: p.title,
+                                songs: p.songs,
+                              );
                             } else if (val == 'delete') {
                               _confirmDeletePlaylist(context, library, p);
                             }
@@ -562,6 +615,16 @@ class _LibraryScreenState extends State<LibraryScreen>
                                   Icon(Icons.playlist_play_rounded, size: 20),
                                   SizedBox(width: 12),
                                   Text('Open Playlist'),
+                                ],
+                              ),
+                            ),
+                            PopupMenuItem(
+                              value: 'export',
+                              child: Row(
+                                children: [
+                                  Icon(Icons.file_upload_outlined, size: 20),
+                                  SizedBox(width: 12),
+                                  Text('Export Playlist'),
                                 ],
                               ),
                             ),
@@ -667,6 +730,60 @@ class _LibraryScreenState extends State<LibraryScreen>
     if (confirmed == true) {
       await library.deletePlaylist(playlist.id);
     }
+  }
+
+  Future<void> _showFavouriteSongsMenu(
+    BuildContext context,
+    List<Song> liked,
+  ) async {
+    final colorScheme = Theme.of(context).colorScheme;
+    final parentContext = context;
+    await showModalBottomSheet<void>(
+      context: context,
+      useSafeArea: true,
+      showDragHandle: true,
+      backgroundColor: colorScheme.surfaceContainerLow,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (sheetCtx) => SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              minTileHeight: 56,
+              leading: const Icon(Icons.favorite_outline_rounded),
+              title: const Text('Open Favourite Songs'),
+              onTap: () {
+                Navigator.pop(sheetCtx);
+                Navigator.of(parentContext).push(
+                  MaterialPageRoute(
+                    builder: (_) => const LikedSongsScreen(),
+                  ),
+                );
+              },
+            ),
+            ListTile(
+              key: const Key('favourite_songs_export_menu_item'),
+              minTileHeight: 56,
+              leading: const Icon(Icons.file_upload_outlined),
+              title: const Text('Export Playlist'),
+              subtitle: const Text('Save as .m3u or .csv'),
+              onTap: () {
+                Navigator.pop(sheetCtx);
+                PlaylistTransferUi.showExportPlaylistSheet(
+                  parentContext,
+                  playlistTitle: 'Favourite Songs',
+                  songs: liked,
+                );
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
   }
 
   void _showCreatePlaylistDialog(
@@ -785,6 +902,23 @@ class _PlaylistDetailsSheetState extends State<_PlaylistDetailsSheet> {
                       ),
                     ],
                   ),
+                ),
+                IconButton(
+                  key: const Key('playlist_sheet_export_button'),
+                  tooltip: 'Export Playlist',
+                  constraints:
+                      const BoxConstraints(minWidth: 48, minHeight: 48),
+                  icon: Icon(
+                    Icons.file_upload_outlined,
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                  onPressed: () {
+                    PlaylistTransferUi.showExportPlaylistSheet(
+                      context,
+                      playlistTitle: playlist.title,
+                      songs: playlist.songs,
+                    );
+                  },
                 ),
                 if (playlist.songs.isNotEmpty)
                   FilledButton.icon(

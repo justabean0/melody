@@ -293,5 +293,8 @@ class MelodyApplication : Application() {
 
         // 10. Setup Scoped Storage Local Audio & MediaStore Channel
         LocalAudioHandler.register(engine.dartExecutor.binaryMessenger, this) { currentActivity }
+
+        // 11. Setup Zero-Permission SAF, MediaStore & ZIP Playlist Transfer Channel
+        PlaylistTransferHandler.register(engine.dartExecutor.binaryMessenger, this) { currentActivity }
     }
 }

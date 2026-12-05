@@ -147,6 +147,15 @@ class MainActivity: FlutterActivity() {
         registerBatteryChannel(flutterEngine.dartExecutor.binaryMessenger, this)
         registerExtractorChannel(flutterEngine.dartExecutor.binaryMessenger)
         LocalAudioHandler.register(flutterEngine.dartExecutor.binaryMessenger, this) { this }
+        PlaylistTransferHandler.register(flutterEngine.dartExecutor.binaryMessenger, this) { this }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (PlaylistTransferHandler.onActivityResult(requestCode, resultCode, data, this)) {
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     override fun onRequestPermissionsResult(

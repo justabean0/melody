@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import '../../config/build_flags.dart';
 import '../../providers/theme_provider.dart';
@@ -8,9 +9,11 @@ import '../../services/battery_service.dart';
 import '../../services/database_service.dart';
 import '../../services/innertube_version_manager.dart';
 import '../../services/log_service.dart';
+import '../../services/playlist_transfer_service.dart';
 import '../../services/stream_resolver_service.dart';
 import '../../services/update_service.dart';
 import '../components/language_selection_dialog.dart';
+import '../components/playlist_transfer_dialogs.dart';
 import '../components/update_dialog.dart';
 import 'diagnostics_screen.dart';
 
@@ -31,6 +34,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   String _currentVersion = '1.0.0';
   bool _isBatteryUnrestricted = true;
   bool _backgroundPlayback = false;
+  late bool _autoBackupEnabled;
 
   @override
   void initState() {
@@ -40,6 +44,9 @@ class _SettingsScreenState extends State<SettingsScreen>
     _quality = DatabaseService.getAudioQuality();
     _autoCheckUpdates = DatabaseService.getAutoCheckUpdates();
     _updateSource = DatabaseService.getUpdateSource();
+    _autoBackupEnabled = DatabaseService.getAutoBackupEnabled();
+    PlaylistTransferService().lastAutoBackupNotifier.value =
+        DatabaseService.getLastAutoBackupAt();
     DatabaseService.getBackgroundPlaybackEnabled().then((val) {
       if (mounted) setState(() => _backgroundPlayback = val);
     });
@@ -284,6 +291,35 @@ class _SettingsScreenState extends State<SettingsScreen>
     setState(() => _skipSilence = val);
     await DatabaseService.setSkipSilence(val);
     await MelodyAudioService().setSkipSilence(val);
+  }
+
+  Future<void> _onAutoBackupChanged(bool val) async {
+    setState(() => _autoBackupEnabled = val);
+    await DatabaseService.setAutoBackupEnabled(val);
+    if (!val) return;
+    final res = await PlaylistTransferService().mirrorBackupNow();
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.hideCurrentSnackBar();
+    if (res.mirrored) {
+      messenger?.showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Auto-backup mirrored to Documents/Melody/melody_playlists_backup.json',
+          ),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    } else if (res.reason == 'storage_permission_required') {
+      messenger?.showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Auto-backup enabled; storage permission is needed on Android 9 and below.',
+          ),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
   }
 
   @override
@@ -644,7 +680,98 @@ class _SettingsScreenState extends State<SettingsScreen>
             ),
             const SizedBox(height: 14),
 
-            // Card 4: Lyrics & Sync
+            // Card 4: Backup & Restore
+            _SettingsSectionCard(
+              title: 'Backup & Restore',
+              children: [
+                ListTile(
+                  key: const Key('settings_export_backup_tile'),
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 2,
+                  ),
+                  leading: Icon(
+                    Icons.backup_outlined,
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                  title: const Text('Export Library Backup'),
+                  subtitle: Text(
+                    'Save all playlists and Favourite Songs (.melody.json)',
+                    style: TextStyle(color: colorScheme.onSurfaceVariant),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right_rounded,
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                  onTap: () =>
+                      PlaylistTransferUi.exportFullLibraryBackup(context),
+                ),
+                ListTile(
+                  key: const Key('settings_import_playlists_tile'),
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 2,
+                  ),
+                  leading: Icon(
+                    Icons.file_download_outlined,
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                  title: const Text('Import Playlists'),
+                  subtitle: Text(
+                    'Melody, ViMusic, RiMusic, InnerTune, M3U, CSV, or YouTube URL',
+                    style: TextStyle(color: colorScheme.onSurfaceVariant),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right_rounded,
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                  onTap: () =>
+                      PlaylistTransferUi.showImportPlaylistsSheet(context),
+                ),
+                ValueListenableBuilder<DateTime?>(
+                  valueListenable:
+                      PlaylistTransferService().lastAutoBackupNotifier,
+                  builder: (_, lastBackupAt, __) {
+                    final String subtitleText;
+                    if (_autoBackupEnabled && lastBackupAt != null) {
+                      final formatted = DateFormat.yMMMd()
+                          .add_jm()
+                          .format(lastBackupAt.toLocal());
+                      subtitleText =
+                          'Mirrors melody_playlists_backup.json to Documents/Melody · Saved $formatted';
+                    } else if (_autoBackupEnabled) {
+                      subtitleText =
+                          'Mirrors melody_playlists_backup.json to Documents/Melody when playlists change';
+                    } else {
+                      subtitleText =
+                          'Automatically mirror melody_playlists_backup.json to Documents/Melody';
+                    }
+
+                    return SwitchListTile(
+                      key: const Key('settings_auto_backup_switch'),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 2,
+                      ),
+                      secondary: Icon(
+                        Icons.folder_copy_outlined,
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                      title: const Text('Auto-Backup to Documents'),
+                      subtitle: Text(
+                        subtitleText,
+                        style: TextStyle(color: colorScheme.onSurfaceVariant),
+                      ),
+                      value: _autoBackupEnabled,
+                      onChanged: _onAutoBackupChanged,
+                    );
+                  },
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+
+            // Card 5: Lyrics & Sync
             _SettingsSectionCard(
               title: 'Lyrics & Sync',
               children: [
