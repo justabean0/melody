@@ -32,6 +32,8 @@ class _TestPlaybackProvider extends ChangeNotifier implements PlaybackProvider {
   double lastSpeed = 1.0;
   int clearQueueCalls = 0;
   int playSongCalls = 0;
+  int playNextCalls = 0;
+  int playPreviousCalls = 0;
 
   void seed(Song song, {List<Song>? queue, int currentIndex = 0}) {
     _currentSong = song;
@@ -92,6 +94,7 @@ class _TestPlaybackProvider extends ChangeNotifier implements PlaybackProvider {
 
   @override
   Future<void> playNext() async {
+    playNextCalls++;
     if (_currentIndex + 1 < _queue.length) {
       _currentIndex += 1;
       _currentSong = _queue[_currentIndex];
@@ -101,6 +104,7 @@ class _TestPlaybackProvider extends ChangeNotifier implements PlaybackProvider {
 
   @override
   Future<void> playPrevious() async {
+    playPreviousCalls++;
     if (_currentIndex > 0) {
       _currentIndex -= 1;
       _currentSong = _queue[_currentIndex];
@@ -1042,31 +1046,34 @@ void main() {
         expect(pageViewFinder, findsOneWidget);
         expect(find.text('First Track'), findsOneWidget);
 
-        // Swipe left -> advances to Second Track
+        // Swipe left -> advances to Second Track via in-queue jump/skip (not playSong)
         await tester.fling(pageViewFinder, const Offset(-350, 0), 1000);
         await tester.pumpAndSettle();
 
         expect(playback.currentIndex, 1);
         expect(playback.currentSong?.id, 'q_2');
-        expect(playback.playSongCalls, 1);
+        expect(playback.playNextCalls, 1);
+        expect(playback.playSongCalls, 0);
         expect(find.text('Second Track'), findsOneWidget);
 
-        // Swipe right -> returns to First Track
+        // Swipe right -> returns to First Track via in-queue jump/skip (not playSong)
         await tester.fling(pageViewFinder, const Offset(350, 0), 1000);
         await tester.pumpAndSettle();
 
         expect(playback.currentIndex, 0);
         expect(playback.currentSong?.id, 'q_1');
-        expect(playback.playSongCalls, 2);
+        expect(playback.playPreviousCalls, 1);
+        expect(playback.playSongCalls, 0);
         expect(find.text('First Track'), findsOneWidget);
 
-        // Programmatic advance via Next button syncs PageView without double-firing playSong
+        // Programmatic advance via Next button syncs PageView without double-firing
         await tester.tap(find.byTooltip('Next track'));
         await tester.pumpAndSettle();
 
         expect(playback.currentIndex, 1);
         expect(playback.currentSong?.id, 'q_2');
-        expect(playback.playSongCalls, 2);
+        expect(playback.playNextCalls, 2);
+        expect(playback.playSongCalls, 0);
         final pageView = tester.widget<PageView>(pageViewFinder);
         expect(pageView.controller?.page?.round(), 1);
       },

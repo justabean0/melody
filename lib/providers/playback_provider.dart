@@ -57,6 +57,34 @@ class PlaybackProvider extends ChangeNotifier {
     reorderHandlerByProvider[provider]?.call(oldIndex, newIndex);
   }
 
+  /// Jumps directly to [index] in the active queue using the in-queue skip/jump path
+  /// (preserving `Queued`/`Autoplay` badges and `<20s` early-skip re-seeding on next).
+  static Future<void> jumpToQueueIndex(
+    PlaybackProvider provider,
+    int index,
+  ) async {
+    final service = _serviceByProvider[provider];
+    if (service != null) {
+      await service.jumpToQueueIndex(index);
+      return;
+    }
+    if (index == provider.currentIndex + 1) {
+      await provider.playNext();
+      return;
+    }
+    if (index == provider.currentIndex - 1) {
+      await provider.playPrevious();
+      return;
+    }
+    if (index >= 0 && index < provider.queue.length) {
+      await provider.playSong(
+        provider.queue[index],
+        contextQueue: provider.queue,
+        startIndex: index,
+      );
+    }
+  }
+
   /// Returns true if [songId] was explicitly queued by the user on [provider].
   static bool isUserQueued(PlaybackProvider provider, String songId) {
     final service = _serviceByProvider[provider];

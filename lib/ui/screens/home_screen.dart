@@ -473,7 +473,6 @@ class _HomeScreenState extends State<HomeScreen> {
                                   .map(
                                     (song) => SongTile(
                                       song: song,
-                                      contextQueue: _quickPicks,
                                       contentPadding: const EdgeInsets.fromLTRB(
                                           16, 0, 2, 0),
                                     ),
@@ -527,7 +526,6 @@ class _HomeScreenState extends State<HomeScreen> {
                 ..._quickPicks.skip(quickPickPool.length).map(
                       (song) => SongTile(
                         song: song,
-                        contextQueue: _quickPicks,
                       ),
                     ),
               ],
@@ -804,11 +802,7 @@ class _HomeScreenState extends State<HomeScreen> {
             imageUrl: song.thumbnailUrl,
             fallbackIcon: Icons.music_note_rounded,
             onTap: () {
-              context.read<PlaybackProvider>().playSong(
-                    song,
-                    contextQueue: shelf.songs,
-                    startIndex: index,
-                  );
+              context.read<PlaybackProvider>().playSong(song);
             },
           );
         },

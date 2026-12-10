@@ -2550,9 +2550,23 @@ class InnerTubeService {
   static ({List<Song> songs, String? relatedBrowseId}) parseWatchNextResponse(
     Map<String, dynamic> data,
   ) {
+    final parsed = _parseWatchNextPayload(data);
+    return (songs: parsed.songs, relatedBrowseId: parsed.relatedBrowseId);
+  }
+
+  static ({
+    List<Song> songs,
+    String? relatedBrowseId,
+    String? automixPlaylistId,
+    String? automixParams,
+    String? automixVideoId,
+  }) _parseWatchNextPayload(Map<String, dynamic> data) {
     final songs = <Song>[];
     final seenIds = <String>{};
     String? relatedBrowseId;
+    String? automixPlaylistId;
+    String? automixParams;
+    String? automixVideoId;
 
     final tabs = data['contents']?['singleColumnMusicWatchNextResultsRenderer']
             ?['tabbedRenderer']?['watchNextTabbedResultsRenderer']?['tabs']
@@ -2587,6 +2601,35 @@ class InnerTubeService {
         if (playlistContents != null) {
           for (final item in playlistContents) {
             if (item is! Map<String, dynamic>) continue;
+            final automix =
+                item['automixPreviewVideoRenderer'] as Map<String, dynamic>?;
+            if (automix != null) {
+              final nav = automix['content']?['automixPlaylistVideoRenderer']
+                          ?['navigationEndpoint'] as Map<String, dynamic>? ??
+                      automix['navigationEndpoint'] as Map<String, dynamic>?;
+              final watchPlaylist =
+                  nav?['watchPlaylistEndpoint'] as Map<String, dynamic>?;
+              final watchEndpoint =
+                  nav?['watchEndpoint'] as Map<String, dynamic>?;
+              final candidatePlaylistId =
+                  watchPlaylist?['playlistId']?.toString() ??
+                      watchEndpoint?['playlistId']?.toString();
+              final candidateParams =
+                  watchPlaylist?['params']?.toString() ??
+                      watchEndpoint?['params']?.toString();
+              final candidateVideoId = watchEndpoint?['videoId']?.toString();
+              if (candidatePlaylistId != null &&
+                  candidatePlaylistId.isNotEmpty) {
+                automixPlaylistId ??= candidatePlaylistId;
+              }
+              if (candidateParams != null && candidateParams.isNotEmpty) {
+                automixParams ??= candidateParams;
+              }
+              if (candidateVideoId != null && candidateVideoId.isNotEmpty) {
+                automixVideoId ??= candidateVideoId;
+              }
+              continue;
+            }
             final renderer =
                 item['playlistPanelVideoRenderer'] as Map<String, dynamic>? ??
                     item['playlistPanelVideoWrapperRenderer']?['primaryRenderer']
@@ -2649,7 +2692,13 @@ class InnerTubeService {
       }
     }
 
-    return (songs: songs, relatedBrowseId: relatedBrowseId);
+    return (
+      songs: songs,
+      relatedBrowseId: relatedBrowseId,
+      automixPlaylistId: automixPlaylistId,
+      automixParams: automixParams,
+      automixVideoId: automixVideoId,
+    );
   }
 
   /// Calls YouTube Music `/youtubei/v1/next` (`RDAMVM<videoId>` radio) to fetch
@@ -2686,6 +2735,8 @@ class InnerTubeService {
       'videoId': cleanId,
       'playlistId': 'RDAMVM$cleanId',
       'isAudioOnly': true,
+      'enablePersistentPlaylistPanel': true,
+      'tunerSettingValue': 'AUTOMIX_SETTING_NORMAL',
     };
 
     try {
@@ -2700,18 +2751,76 @@ class InnerTubeService {
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
         if (data is Map<String, dynamic>) {
-          final parsed = parseWatchNextResponse(data);
-          if (parsed.songs.isNotEmpty || parsed.relatedBrowseId != null) {
-            _saveLruCache(
-              _watchNextMemoryCache,
-              cacheKey,
-              (
-                songs: List<Song>.unmodifiable(parsed.songs),
-                relatedBrowseId: parsed.relatedBrowseId,
-              ),
-            );
+          final parsed = _parseWatchNextPayload(data);
+          var mergedSongs = List<Song>.from(parsed.songs);
+          var relatedBrowseId = parsed.relatedBrowseId;
+
+          final nonSeedCount =
+              mergedSongs.where((s) => s.id != cleanId).length;
+          final hasAutomixFollowUp =
+              (parsed.automixPlaylistId != null &&
+                      parsed.automixPlaylistId!.isNotEmpty) ||
+                  (parsed.automixParams != null &&
+                      parsed.automixParams!.isNotEmpty);
+          if ((mergedSongs.length <= 2 || nonSeedCount <= 2) &&
+              hasAutomixFollowUp &&
+              !AntiBotService.isSafeModeActive) {
+            final followUpBody = <String, dynamic>{
+              ..._clientContext(gl: effectiveGl, hl: effectiveHl),
+              'videoId': (parsed.automixVideoId != null &&
+                      parsed.automixVideoId!.isNotEmpty)
+                  ? parsed.automixVideoId!
+                  : cleanId,
+              'playlistId': (parsed.automixPlaylistId != null &&
+                      parsed.automixPlaylistId!.isNotEmpty)
+                  ? parsed.automixPlaylistId!
+                  : 'RDAMVM$cleanId',
+              if (parsed.automixParams != null &&
+                  parsed.automixParams!.isNotEmpty)
+                'params': parsed.automixParams,
+              'isAudioOnly': true,
+              'enablePersistentPlaylistPanel': true,
+              'tunerSettingValue': 'AUTOMIX_SETTING_NORMAL',
+            };
+            try {
+              final followUpResponse = await _httpClient
+                  .post(
+                    Uri.parse('$_baseUrl/next'),
+                    headers: _headers(gl: effectiveGl),
+                    body: jsonEncode(followUpBody),
+                  )
+                  .timeout(const Duration(seconds: 6));
+              if (followUpResponse.statusCode == 200) {
+                final followUpData = jsonDecode(followUpResponse.body);
+                if (followUpData is Map<String, dynamic>) {
+                  final followUpParsed = _parseWatchNextPayload(followUpData);
+                  final seenIds = mergedSongs.map((s) => s.id).toSet();
+                  for (final s in followUpParsed.songs) {
+                    if (seenIds.add(s.id)) {
+                      mergedSongs.add(s);
+                    }
+                  }
+                  relatedBrowseId ??= followUpParsed.relatedBrowseId;
+                }
+              } else if (followUpResponse.statusCode == 403 ||
+                  followUpResponse.statusCode == 429) {
+                AntiBotService.tripOnBotDetected(
+                    'WatchNext automix HTTP ${followUpResponse.statusCode}');
+              }
+            } catch (e) {
+              debugPrint(
+                  'InnerTubeService.getWatchNextMix automix follow-up failed for $cleanId: $e');
+            }
           }
-          return parsed;
+
+          final result = (
+            songs: List<Song>.unmodifiable(mergedSongs),
+            relatedBrowseId: relatedBrowseId,
+          );
+          if (mergedSongs.isNotEmpty || relatedBrowseId != null) {
+            _saveLruCache(_watchNextMemoryCache, cacheKey, result);
+          }
+          return result;
         }
       } else if (response.statusCode == 403 || response.statusCode == 429) {
         AntiBotService.tripOnBotDetected('WatchNext HTTP ${response.statusCode}');

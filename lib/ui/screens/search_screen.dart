@@ -508,7 +508,6 @@ class _SearchScreenState extends State<SearchScreen> {
           ),
           ...results.songs.map((s) => SongTile(
                 song: s,
-                contextQueue: results.songs,
                 recordSearchSelection: true,
               )),
         ],
@@ -530,7 +529,6 @@ class _SearchScreenState extends State<SearchScreen> {
           ),
           ...results.videos.map((s) => SongTile(
                 song: s,
-                contextQueue: results.videos,
                 recordSearchSelection: true,
               )),
         ],

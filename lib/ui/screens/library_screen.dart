@@ -239,8 +239,6 @@ class _LibraryScreenState extends State<LibraryScreen>
             history.length,
             (i) => SongTile(
               song: history[i],
-              contextQueue: history,
-              index: i,
             ),
           ),
         ],

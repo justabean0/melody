@@ -764,11 +764,7 @@ class _PlayerScreenState extends State<PlayerScreen>
               if (newIndex == targetIndex) return;
               if (newIndex < 0 || newIndex >= items.length) return;
               _lastSyncedQueueIndex = newIndex;
-              playback.playSong(
-                items[newIndex],
-                contextQueue: state.queue.isNotEmpty ? state.queue : items,
-                startIndex: newIndex,
-              );
+              PlaybackProvider.jumpToQueueIndex(playback, newIndex);
             },
             itemBuilder: (_, index) {
               return Padding(

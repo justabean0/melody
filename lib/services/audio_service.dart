@@ -1786,6 +1786,18 @@ class MelodyAudioService {
     }
   }
 
+  Future<void> jumpToQueueIndex(int index) async {
+    if (index < 0 || index >= _queue.length || index == _currentIndex) return;
+    if (index == _currentIndex + 1) {
+      await playNext();
+      return;
+    }
+    _finalizeOutgoingTrackTelemetry();
+    _currentIndex = index;
+    _pruneQueueTagSetsFrom(index);
+    await _playCurrent();
+  }
+
   Future<void> playPrevious() async {
     if (_position.inSeconds > 3) {
       await seek(Duration.zero);
