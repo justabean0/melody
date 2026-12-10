@@ -37,8 +37,8 @@ class UpdateService {
   static http.Client get _client => clientOverride ?? _httpClient;
 
   /// Default application version matching pubspec.yaml
-  static const String appVersion = '1.2.5';
-  static const int appBuildNumber = 21;
+  static const String appVersion = '1.2.6';
+  static const int appBuildNumber = 22;
 
   /// Whether the user has opted into beta (pre-release) updates.
   static bool getBetaUpdatesEnabled() => DatabaseService.getBetaUpdatesEnabled();
