@@ -82,6 +82,7 @@ class RecommendationService {
       _relatedTracksCache = LinkedHashMap();
   static final LinkedHashMap<String, ({List<PersonalizedShelf> shelves, DateTime cachedAt})>
       _personalizedShelvesCache = LinkedHashMap();
+  static final Map<String, Future<List<Song>>> _inFlightGenreTracks = {};
 
   @visibleForTesting
   static int get moodGenreCacheLength => _moodGenreCache.length;
@@ -319,6 +320,7 @@ class RecommendationService {
     _featuredBrowseCacheTime.clear();
     _relatedTracksCache.clear();
     _personalizedShelvesCache.clear();
+    _inFlightGenreTracks.clear();
   }
 
   /// Maps supported languages to country/language codes and target genre/hub keywords
@@ -1016,6 +1018,7 @@ class RecommendationService {
           filter: SearchFilter.songs,
           gl: gl,
           hl: hl,
+          trackBurst: false,
         );
         collect(res.songs);
       } catch (_) {}
@@ -1036,28 +1039,44 @@ class RecommendationService {
     return result;
   }
 
-  /// Searches targeted single tracks for a given language and genre
+  /// Searches targeted single tracks for a given language and genre,
+  /// coalescing concurrent identical requests across Quick Picks & Home shelves.
   static Future<List<Song>> getGenreTracks(
     String language,
     String genre, {
     String? gl,
     String? hl,
   }) async {
-    try {
-      final config = getLanguageConfig(language);
-      final res = await InnerTubeService.search(
-        '$language $genre',
-        filter: SearchFilter.songs,
-        gl: gl ?? config.gl,
-        hl: hl ?? config.hl,
-      );
-      return res.songs
-          .where((s) => _isEligibleTrackForConfig(s, config))
-          .take(16)
-          .toList();
-    } catch (_) {
-      return const [];
+    final config = getLanguageConfig(language);
+    final effectiveGl = gl ?? config.gl;
+    final effectiveHl = hl ?? config.hl;
+    final flightKey = '$language|$genre|$effectiveGl|$effectiveHl';
+    final inFlight = _inFlightGenreTracks[flightKey];
+    if (inFlight != null) {
+      return inFlight;
     }
+
+    final future = () async {
+      try {
+        final res = await InnerTubeService.search(
+          '$language $genre',
+          filter: SearchFilter.songs,
+          gl: effectiveGl,
+          hl: effectiveHl,
+          trackBurst: false,
+        );
+        return res.songs
+            .where((s) => _isEligibleTrackForConfig(s, config))
+            .take(16)
+            .toList();
+      } catch (_) {
+        return const <Song>[];
+      } finally {
+        _inFlightGenreTracks.remove(flightKey);
+      }
+    }();
+    _inFlightGenreTracks[flightKey] = future;
+    return future;
   }
 
   /// Searches for trending SINGLE songs for specific languages and mood using real InnerTube browse
@@ -1140,6 +1159,7 @@ class RecommendationService {
               filter: SearchFilter.songs,
               gl: config.gl,
               hl: config.hl,
+              trackBurst: false,
             );
             final eligible = searchRes.songs
                 .where((s) => _isEligibleTrackForConfig(s, config))
@@ -1272,6 +1292,7 @@ class RecommendationService {
             filter: SearchFilter.songs,
             gl: config.gl,
             hl: config.hl,
+            trackBurst: false,
           );
           final eligible = searchRes.songs
               .where((s) => _isEligibleTrackForConfig(s, config))
@@ -1450,6 +1471,7 @@ class RecommendationService {
             filter: SearchFilter.playlists,
             gl: config.gl,
             hl: config.hl,
+            trackBurst: false,
           );
           for (final pl in searchRes.playlists.where((p) => !_isExcludedForConfig(p.title, config)).take(4)) {
             langCards.add(BrowseMediaItem(
@@ -2055,6 +2077,7 @@ class RecommendationService {
             filter: SearchFilter.songs,
             gl: config.gl,
             hl: config.hl,
+            trackBurst: false,
           );
           return res.songs
               .where((s) => _isEligibleTrackForConfig(s, config))
@@ -2223,6 +2246,7 @@ class RecommendationService {
             filter: SearchFilter.songs,
             gl: primaryConfig.gl,
             hl: primaryConfig.hl,
+            trackBurst: false,
           ).then((r) => r.songs).catchError((_) => const <Song>[]);
 
           final results = await Future.wait([relFuture, deepCutsFuture]);
@@ -2358,6 +2382,7 @@ class RecommendationService {
               filter: SearchFilter.songs,
               gl: config.gl,
               hl: config.hl,
+              trackBurst: false,
             )
                 .then(
                   (r) => r.songs
@@ -2910,6 +2935,7 @@ class RecommendationService {
         final searchRes = await InnerTubeService.search(
           query,
           filter: SearchFilter.songs,
+          trackBurst: false,
         );
         if (searchRes.songs.isNotEmpty) {
           allBatches[0] = [...allBatches[0], ...searchRes.songs];

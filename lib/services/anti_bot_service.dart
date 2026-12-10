@@ -51,6 +51,9 @@ class AntiBotService {
   /// Reason why Safe Mode was activated
   static String? get activeReason => _activeReason;
 
+  /// Expiration timestamp for the currently active Safe Mode window
+  static DateTime? get safeModeUntil => _safeModeUntil;
+
   /// Time remaining before Safe Mode expires
   static Duration? get remainingCooldown {
     if (_safeModeUntil == null) return null;

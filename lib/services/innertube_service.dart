@@ -1508,26 +1508,51 @@ class InnerTubeService {
     return const SearchResult();
   }
 
+  static String? _lastSafeProxyLogKey;
+  static DateTime? _lastSafeProxyLogAt;
+
+  static void _logSafeProxyRouteOnce() {
+    final reason = AntiBotService.activeReason ?? 'Cooldown';
+    final untilMs = AntiBotService.safeModeUntil?.millisecondsSinceEpoch ?? 0;
+    final key = '$reason|$untilMs';
+    final now = DateTime.now();
+    if (_lastSafeProxyLogKey == key &&
+        _lastSafeProxyLogAt != null &&
+        now.difference(_lastSafeProxyLogAt!) < const Duration(seconds: 30)) {
+      return;
+    }
+    _lastSafeProxyLogKey = key;
+    _lastSafeProxyLogAt = now;
+    LogService.info(
+      'Anti-bot shield active ($reason). Routing search via safe proxy...',
+      tag: 'InnerTubeService',
+    );
+    debugPrint(
+      '🛡️ InnerTubeService: Anti-bot shield active ($reason). Routing search via safe proxy...',
+    );
+  }
+
   /// Search music, albums, artists, playlists using real InnerTube POST endpoint
   static Future<SearchResult> search(
     String query, {
     SearchFilter filter = SearchFilter.all,
     String? gl,
     String? hl,
+    bool trackBurst = true,
   }) async {
     final clean = query.trim();
     if (clean.isEmpty) return const SearchResult();
 
-    // Record search operation for anti-bot rate tracking
-    AntiBotService.recordSearch(query: clean);
+    // Record user/explicit search operations for anti-bot rate tracking;
+    // internal feed/discovery calls pass trackBurst: false so multi-language
+    // Home refreshes do not trip the user-search burst circuit breaker.
+    if (trackBurst) {
+      AntiBotService.recordSearch(query: clean);
+    }
 
     // If proactive anti-bot shield is active, route search directly through safe proxy
     if (AntiBotService.isSafeModeActive) {
-      LogService.info(
-        'Anti-bot shield active (${AntiBotService.activeReason}). Routing search via safe proxy...',
-        tag: 'InnerTubeService',
-      );
-      debugPrint('🛡️ InnerTubeService: Anti-bot shield active (${AntiBotService.activeReason}). Routing search via safe proxy...');
+      _logSafeProxyRouteOnce();
       return _searchViaSafeProxy(clean);
     }
 
@@ -2379,6 +2404,8 @@ class InnerTubeService {
     _quickPicksMemoryCache.clear();
     _quickPicksCacheTimestamp.clear();
     _quickPicksTasteVersion.clear();
+    _lastSafeProxyLogKey = null;
+    _lastSafeProxyLogAt = null;
     clearRadioAndRelatedCache();
   }
 

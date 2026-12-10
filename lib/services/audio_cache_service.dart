@@ -11,17 +11,20 @@ class _HeadMeta {
   final int totalLength;
   final String mimeType;
   final int? itag;
+  final int? clen;
 
   const _HeadMeta({
     required this.totalLength,
     required this.mimeType,
     this.itag,
+    this.clen,
   });
 
   String toJsonString() => jsonEncode({
         'totalLength': totalLength,
         'mimeType': mimeType,
         if (itag != null) 'itag': itag,
+        if (clen != null) 'clen': clen,
       });
 
   static _HeadMeta? tryParse(String raw) {
@@ -34,10 +37,12 @@ class _HeadMeta {
           final total = (decoded['totalLength'] as num?)?.toInt() ?? 0;
           final mime = (decoded['mimeType']?.toString().trim() ?? '');
           final itag = (decoded['itag'] as num?)?.toInt();
+          final clen = (decoded['clen'] as num?)?.toInt();
           return _HeadMeta(
             totalLength: total < 0 ? 0 : total,
             mimeType: mime.isNotEmpty ? mime : 'audio/mp4',
             itag: itag,
+            clen: (clen != null && clen > 0) ? clen : null,
           );
         }
       } catch (_) {
@@ -97,6 +102,71 @@ class AudioCacheService {
     final raw = uri.queryParameters['itag'];
     if (raw == null || raw.isEmpty) return null;
     return int.tryParse(raw);
+  }
+
+  static int? _extractClen(Uri? uri) {
+    if (uri == null) return null;
+    final raw = uri.queryParameters['clen'];
+    if (raw == null || raw.isEmpty) return null;
+    final parsed = int.tryParse(raw);
+    return (parsed != null && parsed > 0) ? parsed : null;
+  }
+
+  static ({int? start, int? end, int? total})? _parseContentRange(
+    String? headerValue,
+  ) {
+    if (headerValue == null) return null;
+    final trimmed = headerValue.trim();
+    if (!trimmed.toLowerCase().startsWith('bytes ')) return null;
+    final spec = trimmed.substring(6).trim();
+    final slashIdx = spec.indexOf('/');
+    if (slashIdx <= 0) return null;
+    final rangePart = spec.substring(0, slashIdx).trim();
+    final totalPart = spec.substring(slashIdx + 1).trim();
+    final total = totalPart == '*' ? null : int.tryParse(totalPart);
+    final validTotal = (total != null && total > 0) ? total : null;
+
+    if (rangePart == '*') {
+      return (start: null, end: null, total: validTotal);
+    }
+    final dashIdx = rangePart.indexOf('-');
+    if (dashIdx <= 0) return null;
+    final start = int.tryParse(rangePart.substring(0, dashIdx).trim());
+    final end = int.tryParse(rangePart.substring(dashIdx + 1).trim());
+    if (start == null || end == null || start < 0 || end < start) return null;
+    return (start: start, end: end, total: validTotal);
+  }
+
+  static bool _headMatchesRemote(
+    _HeadMeta meta,
+    Uri remoteUri, {
+    int? remoteItag,
+  }) {
+    final effectiveItag = remoteItag ?? _extractItag(remoteUri);
+    final itagMatches = meta.itag == null ||
+        effectiveItag == null ||
+        meta.itag == effectiveItag;
+    if (!itagMatches) return false;
+    final remoteClen = _extractClen(remoteUri);
+    if (meta.clen != null && remoteClen != null && meta.clen != remoteClen) {
+      return false;
+    }
+    if (meta.clen == null &&
+        remoteClen != null &&
+        meta.totalLength > 0 &&
+        meta.totalLength != remoteClen) {
+      return false;
+    }
+    return true;
+  }
+
+  static Future<void> _send416(HttpResponse response, int? total) async {
+    response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+    response.headers.set(
+      HttpHeaders.contentRangeHeader,
+      'bytes */${(total != null && total > 0) ? total : '*'}',
+    );
+    await response.close();
   }
 
   static String _inferMimeType(
@@ -239,6 +309,7 @@ class AudioCacheService {
   /// Handles incoming HTTP range streaming requests from AudioPlayer
   static Future<void> _handleProxyRequest(HttpRequest request) async {
     final response = request.response;
+    bool headersSent = false;
     try {
       // Security: Strictly enforce loopback connections only
       if (request.connectionInfo?.remoteAddress.isLoopback != true) {
@@ -270,33 +341,25 @@ class AudioCacheService {
       if (incomingRange != null) {
         final trimmed = incomingRange.trim();
         if (!trimmed.startsWith('bytes=')) {
-          response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
-          response.headers.set(HttpHeaders.contentRangeHeader, 'bytes */*');
-          await response.close();
+          await _send416(response, null);
           return;
         }
         final spec = trimmed.substring(6).trim();
         final parts = spec.split('-');
         if (parts.length != 2) {
-          response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
-          response.headers.set(HttpHeaders.contentRangeHeader, 'bytes */*');
-          await response.close();
+          await _send416(response, null);
           return;
         }
         final parsedStart = int.tryParse(parts[0]);
         if (parsedStart == null || parsedStart < 0) {
-          response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
-          response.headers.set(HttpHeaders.contentRangeHeader, 'bytes */*');
-          await response.close();
+          await _send416(response, null);
           return;
         }
         reqStart = parsedStart;
         if (parts[1].isNotEmpty) {
           final parsedEnd = int.tryParse(parts[1]);
           if (parsedEnd == null || parsedEnd < reqStart) {
-            response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
-            response.headers.set(HttpHeaders.contentRangeHeader, 'bytes */*');
-            await response.close();
+            await _send416(response, null);
             return;
           }
           reqEnd = parsedEnd;
@@ -316,10 +379,8 @@ class AudioCacheService {
         if (headMeta != null) {
           final candidateBytes = await headFile.readAsBytes();
           final remoteItag = _extractItag(remoteUri);
-          final itagMatches = headMeta.itag == null ||
-              remoteItag == null ||
-              headMeta.itag == remoteItag;
-          if (itagMatches && _isValidHeadLength(candidateBytes.length, headMeta)) {
+          if (_headMatchesRemote(headMeta, remoteUri, remoteItag: remoteItag) &&
+              _isValidHeadLength(candidateBytes.length, headMeta)) {
             headBytes = candidateBytes;
             totalLength = headMeta.totalLength;
           }
@@ -327,13 +388,11 @@ class AudioCacheService {
       }
 
       if (totalLength <= 0) {
-        totalLength = int.tryParse(remoteUri.queryParameters['clen'] ?? '') ?? 0;
+        totalLength = _extractClen(remoteUri) ?? 0;
       }
 
       if (totalLength > 0 && reqStart >= totalLength) {
-        response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
-        response.headers.set(HttpHeaders.contentRangeHeader, 'bytes */$totalLength');
-        await response.close();
+        await _send416(response, totalLength);
         return;
       }
 
@@ -350,15 +409,19 @@ class AudioCacheService {
           if (totalLength > 0) {
             response.headers.set(HttpHeaders.contentLengthHeader, totalLength.toString());
           }
-          response.add(headBytes);
+          final headSlice = (totalLength > 0 && headBytes.length > totalLength)
+              ? headBytes.sublist(0, totalLength)
+              : headBytes;
+          headersSent = true;
+          response.add(headSlice);
           await response.flush();
 
-          if (totalLength <= 0 || headBytes.length < totalLength) {
+          if (totalLength <= 0 || headSlice.length < totalLength) {
             await _streamBoundedChunks(
               response: response,
               videoId: id,
               initialRemoteUri: remoteUri,
-              startOffset: headBytes.length,
+              startOffset: headSlice.length,
               endOffset: totalLength > 0 ? totalLength - 1 : null,
               expectedItag: headMeta.itag ?? _extractItag(remoteUri),
             );
@@ -386,6 +449,7 @@ class AudioCacheService {
         final headSliceEnd = (effectiveEnd != null && effectiveEnd + 1 < headBytes.length)
             ? effectiveEnd + 1
             : headBytes.length;
+        headersSent = true;
         response.add(headBytes.sublist(reqStart, headSliceEnd));
         await response.flush();
 
@@ -413,6 +477,10 @@ class AudioCacheService {
       if (totalLength > 0 && firstChunkEnd >= totalLength) {
         firstChunkEnd = totalLength - 1;
       }
+      if (firstChunkEnd < reqStart) {
+        await _send416(response, totalLength);
+        return;
+      }
 
       final probeReq = http.Request('GET', remoteUri)
         ..headers[HttpHeaders.rangeHeader] = 'bytes=$reqStart-$firstChunkEnd'
@@ -421,22 +489,58 @@ class AudioCacheService {
       http.StreamedResponse remoteRes =
           await _httpClient.send(probeReq).timeout(const Duration(seconds: 6));
 
-      // Handle stream expiration or 403/502/416
-      if ((remoteRes.statusCode >= 400 || remoteRes.statusCode == HttpStatus.requestedRangeNotSatisfiable) && id.isNotEmpty) {
+      if (remoteRes.statusCode == HttpStatus.requestedRangeNotSatisfiable) {
+        final cr416 = _parseContentRange(
+          remoteRes.headers[HttpHeaders.contentRangeHeader],
+        );
+        if (cr416?.total != null && cr416!.total! > 0) {
+          totalLength = cr416.total!;
+          if (reqStart >= totalLength) {
+            await _drainStreamQuietly(remoteRes.stream);
+            await _send416(response, totalLength);
+            return;
+          }
+        }
+      }
+
+      // Handle stream expiration or 403/502/premature 416
+      if ((remoteRes.statusCode >= 400 ||
+              remoteRes.statusCode == HttpStatus.requestedRangeNotSatisfiable) &&
+          id.isNotEmpty) {
         await _drainStreamQuietly(remoteRes.stream);
         StreamResolverService.invalidateCache(id);
         await evict(id);
         try {
           final freshUrl = await StreamResolverService.resolveAudioStreamUrl(id, optimistic: false);
           remoteUri = Uri.parse(freshUrl);
+          final freshClen = _extractClen(remoteUri);
+          var retryChunkEnd = reqStart + upstreamChunkSize - 1;
+          if (reqEnd != null && reqEnd < retryChunkEnd) {
+            retryChunkEnd = reqEnd;
+          }
+          if (freshClen != null && retryChunkEnd >= freshClen) {
+            retryChunkEnd = freshClen - 1;
+          }
+          if (freshClen != null && reqStart >= freshClen) {
+            await _send416(response, freshClen);
+            return;
+          }
           final retryReq = http.Request('GET', remoteUri)
-            ..headers[HttpHeaders.rangeHeader] = 'bytes=$reqStart-$firstChunkEnd'
+            ..headers[HttpHeaders.rangeHeader] = 'bytes=$reqStart-$retryChunkEnd'
             ..headers['User-Agent'] = _defaultUserAgent;
           final retryRes =
               await _httpClient.send(retryReq).timeout(const Duration(seconds: 6));
           if (retryRes.statusCode < 400) {
             remoteRes = retryRes;
           } else {
+            if (retryRes.statusCode == HttpStatus.requestedRangeNotSatisfiable) {
+              final crRetry416 = _parseContentRange(
+                retryRes.headers[HttpHeaders.contentRangeHeader],
+              );
+              if (crRetry416?.total != null && crRetry416!.total! > 0) {
+                totalLength = crRetry416.total!;
+              }
+            }
             await _drainStreamQuietly(retryRes.stream);
           }
         } catch (_) {}
@@ -444,9 +548,7 @@ class AudioCacheService {
 
       if (remoteRes.statusCode == HttpStatus.requestedRangeNotSatisfiable) {
         await _drainStreamQuietly(remoteRes.stream);
-        response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
-        response.headers.set(HttpHeaders.contentRangeHeader, 'bytes */$totalLength');
-        await response.close();
+        await _send416(response, totalLength);
         return;
       }
 
@@ -458,16 +560,27 @@ class AudioCacheService {
       }
 
       if (remoteRes.statusCode == HttpStatus.ok) {
+        if (totalLength <= 0 && (remoteRes.contentLength ?? 0) > 0) {
+          totalLength = remoteRes.contentLength!;
+        }
+        if (totalLength > 0 && reqStart >= totalLength) {
+          await _drainStreamQuietly(remoteRes.stream);
+          await _send416(response, totalLength);
+          return;
+        }
         if (reqStart > 0) {
           // Upstream ignored Range header and returned full stream starting from 0.
           // Skip the first reqStart bytes.
           response.statusCode = HttpStatus.partialContent;
-          final effectiveEnd = (reqEnd != null && reqEnd < totalLength) ? reqEnd : (totalLength > 0 ? totalLength - 1 : null);
+          final effectiveEnd = totalLength > 0
+              ? ((reqEnd != null && reqEnd < totalLength) ? reqEnd : totalLength - 1)
+              : reqEnd;
           response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
           if (effectiveEnd != null && totalLength > 0) {
             response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $reqStart-$effectiveEnd/$totalLength');
             response.headers.set(HttpHeaders.contentLengthHeader, '${effectiveEnd - reqStart + 1}');
           }
+          headersSent = true;
           var skipped = 0;
           var sent = 0;
           await for (final chunk in remoteRes.stream) {
@@ -501,20 +614,28 @@ class AudioCacheService {
               response.headers.set(name, value);
             }
           });
+          headersSent = true;
           await response.addStream(remoteRes.stream);
           await response.close();
           return;
         }
       }
 
-      // Extract total length from Content-Range header: bytes start-end/total
-      final cr = remoteRes.headers[HttpHeaders.contentRangeHeader] ?? '';
-      if (cr.contains('/')) {
-        final totalStr = cr.split('/').last.trim();
-        totalLength = int.tryParse(totalStr) ?? totalLength;
+      // Extract authoritative total length from Content-Range header: bytes start-end/total
+      final cr = _parseContentRange(
+        remoteRes.headers[HttpHeaders.contentRangeHeader],
+      );
+      if (cr?.total != null && cr!.total! > 0) {
+        totalLength = cr.total!;
       }
       if (totalLength <= 0) {
         totalLength = remoteRes.contentLength ?? 0;
+      }
+
+      if (totalLength > 0 && reqStart >= totalLength) {
+        await _drainStreamQuietly(remoteRes.stream);
+        await _send416(response, totalLength);
+        return;
       }
 
       final int? effectiveEnd = totalLength > 0
@@ -542,8 +663,18 @@ class AudioCacheService {
         _inferMimeType(remoteUri, headerContentType: ct, itag: _extractItag(remoteUri)),
       );
 
+      headersSent = true;
       var currentOffset = reqStart;
       await for (final chunk in remoteRes.stream) {
+        if (effectiveEnd != null && currentOffset > effectiveEnd) break;
+        if (effectiveEnd != null && currentOffset + chunk.length - 1 > effectiveEnd) {
+          final needed = effectiveEnd - currentOffset + 1;
+          if (needed > 0) {
+            response.add(chunk.sublist(0, needed));
+            currentOffset += needed;
+          }
+          break;
+        }
         response.add(chunk);
         currentOffset += chunk.length;
       }
@@ -563,6 +694,9 @@ class AudioCacheService {
       }
     } catch (_) {
       try {
+        if (!headersSent) {
+          response.statusCode = HttpStatus.badGateway;
+        }
         await response.close();
       } catch (_) {}
     }
@@ -578,19 +712,22 @@ class AudioCacheService {
     int? expectedItag,
   }) async {
     var currentOffset = startOffset;
+    var activeEndOffset = endOffset;
     var remoteUri = initialRemoteUri;
 
     try {
-      while (endOffset == null || currentOffset <= endOffset) {
+      while (activeEndOffset == null || currentOffset <= activeEndOffset) {
         var chunkEnd = currentOffset + upstreamChunkSize - 1;
-        if (endOffset != null && chunkEnd > endOffset) {
-          chunkEnd = endOffset;
+        if (activeEndOffset != null && chunkEnd > activeEndOffset) {
+          chunkEnd = activeEndOffset;
         }
+        if (chunkEnd < currentOffset) break;
         final requestedBytes = chunkEnd - currentOffset + 1;
 
         int retries = 0;
         bool chunkSuccess = false;
         int receivedInChunk = 0;
+        bool reachedUpstreamEof = false;
 
         while (retries < 3 && !chunkSuccess) {
           try {
@@ -602,15 +739,71 @@ class AudioCacheService {
 
             if (chunkRes.statusCode == HttpStatus.partialContent ||
                 (chunkRes.statusCode == HttpStatus.ok && currentOffset == 0)) {
+              final cr = _parseContentRange(
+                chunkRes.headers[HttpHeaders.contentRangeHeader],
+              );
+              if (cr?.total != null && cr!.total! > 0) {
+                final clampedEnd = cr.total! - 1;
+                if (activeEndOffset == null || clampedEnd < activeEndOffset) {
+                  activeEndOffset = clampedEnd;
+                }
+              }
+
               await for (final data in chunkRes.stream) {
+                if (activeEndOffset != null && currentOffset > activeEndOffset) {
+                  break;
+                }
+                if (activeEndOffset != null &&
+                    currentOffset + data.length - 1 > activeEndOffset) {
+                  final needed = activeEndOffset - currentOffset + 1;
+                  if (needed > 0) {
+                    response.add(data.sublist(0, needed));
+                    currentOffset += needed;
+                    receivedInChunk += needed;
+                  }
+                  break;
+                }
                 response.add(data);
                 currentOffset += data.length;
                 receivedInChunk += data.length;
               }
               await response.flush();
               chunkSuccess = true;
+              if (cr?.total != null &&
+                  cr!.total! > 0 &&
+                  currentOffset >= cr.total!) {
+                reachedUpstreamEof = true;
+              }
             } else if (chunkRes.statusCode == HttpStatus.requestedRangeNotSatisfiable) {
+              final cr416 = _parseContentRange(
+                chunkRes.headers[HttpHeaders.contentRangeHeader],
+              );
               await _drainStreamQuietly(chunkRes.stream);
+              if (cr416?.total != null &&
+                  cr416!.total! > 0 &&
+                  currentOffset >= cr416.total!) {
+                debugPrint('AudioCacheService: Reached upstream EOF ($currentOffset/${cr416.total}). Closing chunk stream cleanly.');
+                return;
+              }
+              if (videoId.isNotEmpty && retries < 2) {
+                StreamResolverService.invalidateCache(videoId);
+                await evict(videoId);
+                try {
+                  final freshUrl = await StreamResolverService.resolveAudioStreamUrl(videoId, optimistic: false);
+                  final freshUri = Uri.parse(freshUrl);
+                  final freshItag = _extractItag(freshUri);
+                  if (expectedItag != null && freshItag != null && expectedItag != freshItag) {
+                    debugPrint(
+                      'AudioCacheService: Aborting mid-stream 416 re-resolution due to itag mismatch ($expectedItag != $freshItag)',
+                    );
+                    return;
+                  }
+                  remoteUri = freshUri;
+                  retries++;
+                  await Future.delayed(Duration(milliseconds: 150 * retries));
+                  continue;
+                } catch (_) {}
+              }
               debugPrint('AudioCacheService: Upstream 416 at $currentOffset-$chunkEnd. Terminating chunk stream cleanly.');
               return;
             } else if (chunkRes.statusCode >= 400) {
@@ -653,10 +846,10 @@ class AudioCacheService {
           }
         }
 
-        if (!chunkSuccess || receivedInChunk <= 0) {
+        if (reachedUpstreamEof || !chunkSuccess || receivedInChunk <= 0) {
           break;
         }
-        if (endOffset == null && receivedInChunk < requestedBytes) {
+        if (activeEndOffset == null && receivedInChunk < requestedBytes) {
           // Natural EOF when total length was unknown
           break;
         }
@@ -716,12 +909,8 @@ class AudioCacheService {
         if (await headFile.exists() && await metaFile.exists()) {
           final parsedMeta = _HeadMeta.tryParse(await metaFile.readAsString());
           final existingHeadLen = await headFile.length();
-          final itagMatches = parsedMeta != null &&
-              (parsedMeta.itag == null ||
-                  requestedItag == null ||
-                  parsedMeta.itag == requestedItag);
           if (parsedMeta != null &&
-              itagMatches &&
+              _headMatchesRemote(parsedMeta, uri, remoteItag: requestedItag) &&
               _isValidHeadLength(existingHeadLen, parsedMeta)) {
             try {
               await headFile.setLastModified(DateTime.now());
@@ -754,14 +943,15 @@ class AudioCacheService {
 
         if (streamedRes.statusCode == HttpStatus.ok ||
             streamedRes.statusCode == HttpStatus.partialContent) {
-          int totalLength = int.tryParse(uri.queryParameters['clen'] ?? '') ?? 0;
-
-          final contentRange = streamedRes.headers['content-range'] ?? '';
-          if (totalLength == 0 && contentRange.contains('/')) {
-            totalLength = int.tryParse(contentRange.split('/').last.trim()) ?? 0;
-          }
+          // Prefer authoritative upstream Content-Range / Content-Length over URL clen query param
+          final cr = _parseContentRange(streamedRes.headers['content-range']);
+          int totalLength = cr?.total ?? 0;
           if (totalLength == 0 && streamedRes.statusCode == HttpStatus.ok) {
             totalLength = streamedRes.contentLength ?? 0;
+          }
+          final urlClen = _extractClen(uri);
+          if (totalLength == 0 && urlClen != null) {
+            totalLength = urlClen;
           }
 
           final bytes = await _readCappedHeadBytes(streamedRes.stream, headChunkSize);
@@ -779,6 +969,7 @@ class AudioCacheService {
               itag: requestedItag,
             ),
             itag: requestedItag,
+            clen: urlClen,
           );
 
           if (_isValidHeadLength(bytes.length, meta)) {
@@ -840,8 +1031,8 @@ class AudioCacheService {
     if (meta == null) return false;
     if (!_isValidHeadLength(head.lengthSync(), meta)) return false;
     if (remoteUrl != null) {
-      final remoteItag = _extractItag(Uri.tryParse(remoteUrl));
-      if (meta.itag != null && remoteItag != null && meta.itag != remoteItag) {
+      final remoteUri = Uri.tryParse(remoteUrl);
+      if (remoteUri != null && !_headMatchesRemote(meta, remoteUri)) {
         return false;
       }
     }

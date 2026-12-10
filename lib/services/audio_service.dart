@@ -84,6 +84,9 @@ class MelodyAudioService {
   bool _startupStallRetriedForCurrentTrack = false;
   bool _hasHadPlaybackProgress = false;
   bool _currentPlaybackUsedLocalUri = false;
+  bool _isPreparingSource = false;
+  bool _isRecoveringStream = false;
+  StreamSubscription<PlaybackEvent>? _playbackEventSub;
   String? _lastPrefetchedQueueTargetKey;
   String? _lastProgressPrewarmKey;
 
@@ -253,7 +256,12 @@ class MelodyAudioService {
       return;
     }
     final song = _currentSong;
-    if (song == null || _isLocalTrack(song)) return;
+    if (song == null ||
+        _currentPlaybackUsedLocalUri ||
+        song.isLocal ||
+        song.id.startsWith('local_')) {
+      return;
+    }
     if (processingState != ProcessingState.buffering) return;
     if (_safeBufferedPosition() > Duration.zero || _position > Duration.zero) {
       return;
@@ -303,7 +311,12 @@ class MelodyAudioService {
       return;
     }
     final song = _currentSong;
-    if (song == null || _isLocalTrack(song)) return;
+    if (song == null ||
+        _currentPlaybackUsedLocalUri ||
+        song.isLocal ||
+        song.id.startsWith('local_')) {
+      return;
+    }
     if (_player.processingState != ProcessingState.buffering ||
         _safeBufferedPosition() > Duration.zero ||
         _position > Duration.zero) {
@@ -387,6 +400,7 @@ class MelodyAudioService {
     _positionSub?.cancel();
     _bufferedPositionSub?.cancel();
     _durationSub?.cancel();
+    _playbackEventSub?.cancel();
     _noisySub?.cancel();
 
     unawaited(_initAudioSession());
@@ -432,43 +446,61 @@ class MelodyAudioService {
       }
     });
 
-    _playerStateSub = _player.playerStateStream.listen((state) {
-      if (_isDisposed) return;
-      final wasPlaying = _isPlaying;
-      _isPlaying = state.playing && state.processingState != ProcessingState.completed;
+    _playerStateSub = _player.playerStateStream.listen(
+      (state) {
+        if (_isDisposed) return;
+        final wasPlaying = _isPlaying;
+        _isPlaying = state.playing && state.processingState != ProcessingState.completed;
 
-      if (state.processingState == ProcessingState.buffering) {
-        _armStartupStallWatchdogIfNeeded(state.processingState);
-      } else if (state.processingState == ProcessingState.ready ||
-          state.processingState == ProcessingState.completed ||
-          state.processingState == ProcessingState.idle) {
-        _cancelStartupStallWatchdog();
-      }
-
-      if (state.processingState == ProcessingState.ready && !_isLoading) {
-        _hasHandledCompletion = false;
-      }
-
-      if (state.processingState == ProcessingState.completed && !_isLoading) {
-        _captureListeningProgress(_player.position, maxDeltaMs: 5000);
-        _flushListeningTime();
-        if (!_hasHandledCompletion) {
-          _hasHandledCompletion = true;
-          _handleTrackEnded();
+        if (state.processingState == ProcessingState.buffering) {
+          _armStartupStallWatchdogIfNeeded(state.processingState);
+        } else if (state.processingState == ProcessingState.ready ||
+            state.processingState == ProcessingState.completed ||
+            state.processingState == ProcessingState.idle) {
+          _cancelStartupStallWatchdog();
         }
-      }
 
-      if (wasPlaying != _isPlaying) {
-        if (!_isPlaying) {
+        if (state.processingState == ProcessingState.ready && !_isLoading) {
+          _hasHandledCompletion = false;
+        }
+
+        if (state.processingState == ProcessingState.completed && !_isLoading) {
           _captureListeningProgress(_player.position, maxDeltaMs: 5000);
           _flushListeningTime();
+          if (!_hasHandledCompletion) {
+            _hasHandledCompletion = true;
+            _handleTrackEnded();
+          }
         }
-        _position = _player.position;
-        _emitPositionChange(_position);
-        _updateNotification();
-        _emitStateChange();
-      }
-    });
+
+        if (wasPlaying != _isPlaying) {
+          if (!_isPlaying) {
+            _captureListeningProgress(_player.position, maxDeltaMs: 5000);
+            _flushListeningTime();
+          }
+          _position = _player.position;
+          _emitPositionChange(_position);
+          _updateNotification();
+          _emitStateChange();
+        }
+      },
+      onError: (Object err, StackTrace st) {
+        if (_isDisposed) return;
+        _handlePlaybackStreamError(err);
+      },
+    );
+
+    try {
+      _playbackEventSub = _player.playbackEventStream.listen(
+        (_) {},
+        onError: (Object err, StackTrace st) {
+          if (_isDisposed) return;
+          _handlePlaybackStreamError(err);
+        },
+      );
+    } catch (_) {
+      // Test fakes extending Fake implements AudioPlayer may omit playbackEventStream.
+    }
 
     _positionSub = _player.positionStream.listen((pos) {
       if (_isDisposed) return;
@@ -562,6 +594,18 @@ class MelodyAudioService {
     } catch (_) {}
   }
 
+  static bool _isLoopbackHttpUrl(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || (!uri.isScheme('http') && !uri.isScheme('https'))) {
+      return false;
+    }
+    final host = uri.host.trim().toLowerCase();
+    return host == '127.0.0.1' || host == 'localhost' || host == '::1';
+  }
+
+  @visibleForTesting
+  AudioSource createAudioSourceForTesting(String url) => _createAudioSource(url);
+
   AudioSource _createAudioSource(String url) {
     if (url.startsWith('content://') || url.startsWith('file://')) {
       return AudioSource.uri(Uri.parse(url));
@@ -569,8 +613,14 @@ class MelodyAudioService {
     if (!url.startsWith('http://') && !url.startsWith('https://')) {
       return AudioSource.file(url);
     }
+    final uri = Uri.parse(url);
+    if (_isLoopbackHttpUrl(url)) {
+      // Loopback proxy requests must omit headers so just_audio does not wrap
+      // 127.0.0.1 inside its own secondary _proxyHandlerForUri server.
+      return AudioSource.uri(uri);
+    }
     return AudioSource.uri(
-      Uri.parse(url),
+      uri,
       headers: {
         'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -595,8 +645,6 @@ class MelodyAudioService {
     }
     return null;
   }
-
-  String? _resolvePlayableLocalUri(Song song) => _lookupLocalSourceSync(song)?.uri;
 
   void _evictStaleLocalCandidate(
     Song song,
@@ -843,9 +891,14 @@ class MelodyAudioService {
     Duration? initialPosition,
     String errorLabel = 'AudioPlayer play execution error',
   }) async {
-    await _player
-        .setAudioSource(source, initialPosition: initialPosition)
-        .timeout(timeout);
+    _isPreparingSource = true;
+    try {
+      await _player
+          .setAudioSource(source, initialPosition: initialPosition)
+          .timeout(timeout);
+    } finally {
+      _isPreparingSource = false;
+    }
     _hasHandledCompletion = false;
     if ((_playbackSpeed - 1.0).abs() > 0.01) {
       try {
@@ -865,10 +918,54 @@ class MelodyAudioService {
       await session.setActive(true);
     } catch (_) {}
 
-    unawaited(_player.play().catchError((e) {
+    unawaited(_player.play().catchError((Object e) {
       LogService.error('$errorLabel: $e', tag: 'AudioPlayer');
+      _handlePlaybackStreamError(e);
     }));
     return true;
+  }
+
+  void _handlePlaybackStreamError(Object error) {
+    if (_isDisposed ||
+        _isPausedByUser ||
+        _isPreparingSource ||
+        _isRecoveringStream ||
+        _currentSong == null) {
+      return;
+    }
+    final song = _currentSong!;
+    if (_currentPlaybackUsedLocalUri ||
+        song.isLocal ||
+        song.id.startsWith('local_')) {
+      LogService.warning(
+        'Local playback stream error for ${song.id}: $error',
+        tag: 'AudioPlayer',
+      );
+      return;
+    }
+    if ((_position.inSeconds - _lastRecoveryPosition.inSeconds).abs() <= 2) {
+      _recoveryAttempts++;
+    } else {
+      _lastRecoveryPosition = _position;
+      _recoveryAttempts = 1;
+    }
+    if (_recoveryAttempts > 2) {
+      LogService.warning(
+        'Playback stream error recovery limit reached at $_position for ${song.id}: $error',
+        tag: 'AudioPlayer',
+      );
+      _isPlaying = false;
+      _updateNotification();
+      _emitStateChange();
+      return;
+    }
+    LogService.warning(
+      'Mid-stream playback error at $_position (attempt $_recoveryAttempts/2) for ${song.id}: $error. Recovering stream...',
+      tag: 'AudioPlayer',
+    );
+    unawaited(AudioCacheService.evict(song.id));
+    StreamResolverService.invalidateCache(song.id);
+    unawaited(_recoverStreamAtPosition(_position));
   }
 
   Future<void> _playCurrent({int? token}) async {
@@ -886,6 +983,8 @@ class MelodyAudioService {
     _isPausedByUser = false;
     _needsStreamRecovery = false;
     _recoveryAttempts = 0;
+    _isPreparingSource = false;
+    _isRecoveringStream = false;
     _isLoading = true;
 
     // 1. Immediately cut off old audio while keeping completion guard active during teardown
@@ -1549,7 +1648,8 @@ class MelodyAudioService {
     }
 
     final isLocalTrack = _currentPlaybackUsedLocalUri ||
-        (_currentSong != null && _resolvePlayableLocalUri(_currentSong!) != null);
+        (_currentSong != null &&
+            (_currentSong!.isLocal || _currentSong!.id.startsWith('local_')));
 
     // Detect premature track completion during active playback (remote streams only)
     if (!isLocalTrack &&
@@ -1921,7 +2021,8 @@ class MelodyAudioService {
       await _player.seek(position);
     } catch (e) {
       if (_currentPlaybackUsedLocalUri ||
-          (_currentSong != null && _resolvePlayableLocalUri(_currentSong!) != null)) {
+          (_currentSong != null &&
+              (_currentSong!.isLocal || _currentSong!.id.startsWith('local_')))) {
         LogService.warning('AudioService: Local track seek error ($e)', tag: 'AudioPlayer');
         return;
       }
@@ -1936,7 +2037,8 @@ class MelodyAudioService {
   }
 
   Future<void> _recoverStreamAtPosition(Duration position, {int? token}) async {
-    if (_currentSong == null) return;
+    if (_currentSong == null || _isRecoveringStream) return;
+    _isRecoveringStream = true;
     _lastTrackedPosition = position;
     final opToken = token ?? ++_playOperationToken;
     _hasHandledCompletion = false;
@@ -1961,10 +2063,8 @@ class MelodyAudioService {
       } else {
         _currentPlaybackUsedLocalUri = false;
         StreamResolverService.invalidateCache(_currentSong!.id);
-        directUrl = await StreamResolverService.resolveAudioStreamUrl(
-          _currentSong!.id,
-          songTitle: _currentSong!.title,
-          artist: _currentSong!.artist,
+        directUrl = await _resolveStreamUrl(
+          _currentSong!,
           optimistic: false,
           skipCompanionProxy: true,
         );
@@ -1975,7 +2075,14 @@ class MelodyAudioService {
       final directSource = _createAudioSource(directUrl);
 
       try {
-        await _player.setAudioSource(directSource, initialPosition: position).timeout(const Duration(seconds: 10));
+        _isPreparingSource = true;
+        try {
+          await _player
+              .setAudioSource(directSource, initialPosition: position)
+              .timeout(const Duration(seconds: 10));
+        } finally {
+          _isPreparingSource = false;
+        }
         if ((_playbackSpeed - 1.0).abs() > 0.01) {
           try {
             await _player.setSpeed(_playbackSpeed);
@@ -1993,8 +2100,9 @@ class MelodyAudioService {
           await session.setActive(true);
         } catch (_) {}
 
-        unawaited(_player.play().catchError((e) {
+        unawaited(_player.play().catchError((Object e) {
           LogService.error('AudioPlayer recovery play error: $e', tag: 'AudioPlayer');
+          _handlePlaybackStreamError(e);
         }));
       } catch (pe) {
         // Immediately cancel native ExoPlayer on timeout or error
@@ -2022,6 +2130,7 @@ class MelodyAudioService {
       debugPrint('AudioService: Recovery at position failed: $err');
       LogService.error('Recovery at position failed: $err', tag: 'AudioPlayer');
     } finally {
+      _isRecoveringStream = false;
       if (opToken == _playOperationToken) {
         _isLoading = false;
         _stateChangeController.add(null);
@@ -2261,11 +2370,13 @@ class MelodyAudioService {
     _positionSub?.cancel();
     _bufferedPositionSub?.cancel();
     _durationSub?.cancel();
+    _playbackEventSub?.cancel();
     _noisySub?.cancel();
     _playerStateSub = null;
     _positionSub = null;
     _bufferedPositionSub = null;
     _durationSub = null;
+    _playbackEventSub = null;
     _noisySub = null;
     if (_methodChannelRegistered) {
       _methodChannelRegistered = false;
