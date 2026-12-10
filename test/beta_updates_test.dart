@@ -154,8 +154,8 @@ void main() {
         requestedUri = request.url;
         return http.Response(
           jsonEncode({
-            'tag_name': 'v1.2.6',
-            'name': 'Melody v1.2.6',
+            'tag_name': 'v99.1.0',
+            'name': 'Melody v99.1.0',
             'body': 'Stable release',
             'prerelease': false,
             'draft': false,
@@ -163,13 +163,13 @@ void main() {
               {
                 'name': 'melody-debug.apk',
                 'browser_download_url':
-                    'https://github.com/justabean0/melody/releases/download/v1.2.6/melody-debug.apk',
+                    'https://github.com/justabean0/melody/releases/download/v99.1.0/melody-debug.apk',
                 'size': 90000000,
               },
               {
                 'name': 'app-release.apk',
                 'browser_download_url':
-                    'https://github.com/justabean0/melody/releases/download/v1.2.6/app-release.apk',
+                    'https://github.com/justabean0/melody/releases/download/v99.1.0/app-release.apk',
                 'size': 34000000,
               },
             ],
@@ -185,11 +185,11 @@ void main() {
           equals('https://api.github.com/repos/justabean0/melody/releases/latest'));
       expect(info, isNotNull);
       expect(info!.hasUpdate, isTrue);
-      expect(info.latestVersion, equals('1.2.6'));
+      expect(info.latestVersion, equals('99.1.0'));
       expect(info.isPrerelease, isFalse);
       expect(
         info.downloadUrl,
-        equals('https://github.com/justabean0/melody/releases/download/v1.2.6/app-release.apk'),
+        equals('https://github.com/justabean0/melody/releases/download/v99.1.0/app-release.apk'),
       );
     });
 
@@ -200,8 +200,8 @@ void main() {
         return http.Response(
           jsonEncode([
             {
-              'tag_name': 'v1.2.7-beta.1',
-              'name': 'Melody v1.2.7-beta.1',
+              'tag_name': 'v99.2.0-beta.1',
+              'name': 'Melody v99.2.0-beta.1',
               'body': 'Draft release',
               'prerelease': true,
               'draft': true,
@@ -209,14 +209,14 @@ void main() {
                 {
                   'name': 'app-release.apk',
                   'browser_download_url':
-                      'https://github.com/justabean0/melody/releases/download/v1.2.7-beta.1/app-release.apk',
+                      'https://github.com/justabean0/melody/releases/download/v99.2.0-beta.1/app-release.apk',
                   'size': 35000000,
                 },
               ],
             },
             {
-              'tag_name': 'v1.2.6-beta.2',
-              'name': 'Melody v1.2.6-beta.2',
+              'tag_name': 'v99.1.0-beta.2',
+              'name': 'Melody v99.1.0-beta.2',
               'body': 'Beta 2',
               'prerelease': true,
               'draft': false,
@@ -224,14 +224,14 @@ void main() {
                 {
                   'name': 'app-release.apk',
                   'browser_download_url':
-                      'https://github.com/justabean0/melody/releases/download/v1.2.6-beta.2/app-release.apk',
+                      'https://github.com/justabean0/melody/releases/download/v99.1.0-beta.2/app-release.apk',
                   'size': 34500000,
                 },
               ],
             },
             {
-              'tag_name': 'v1.2.6-beta.10',
-              'name': 'Melody v1.2.6-beta.10',
+              'tag_name': 'v99.1.0-beta.10',
+              'name': 'Melody v99.1.0-beta.10',
               'body': 'Beta 10',
               'prerelease': true,
               'draft': false,
@@ -239,20 +239,20 @@ void main() {
                 {
                   'name': 'melody-debug.apk',
                   'browser_download_url':
-                      'https://github.com/justabean0/melody/releases/download/v1.2.6-beta.10/melody-debug.apk',
+                      'https://github.com/justabean0/melody/releases/download/v99.1.0-beta.10/melody-debug.apk',
                   'size': 90000000,
                 },
                 {
                   'name': 'app-release.apk',
                   'browser_download_url':
-                      'https://github.com/justabean0/melody/releases/download/v1.2.6-beta.10/app-release.apk',
+                      'https://github.com/justabean0/melody/releases/download/v99.1.0-beta.10/app-release.apk',
                   'size': 34800000,
                 },
               ],
             },
             {
-              'tag_name': 'v1.2.5',
-              'name': 'Melody v1.2.5',
+              'tag_name': 'v99.0.0',
+              'name': 'Melody v99.0.0',
               'body': 'Stable',
               'prerelease': false,
               'draft': false,
@@ -260,7 +260,7 @@ void main() {
                 {
                   'name': 'app-release.apk',
                   'browser_download_url':
-                      'https://github.com/justabean0/melody/releases/download/v1.2.5/app-release.apk',
+                      'https://github.com/justabean0/melody/releases/download/v99.0.0/app-release.apk',
                   'size': 34000000,
                 },
               ],
@@ -277,42 +277,42 @@ void main() {
           equals('https://api.github.com/repos/justabean0/melody/releases?per_page=10'));
       expect(info, isNotNull);
       expect(info!.hasUpdate, isTrue);
-      expect(info.latestVersion, equals('1.2.6-beta.10'));
+      expect(info.latestVersion, equals('99.1.0-beta.10'));
       expect(info.isPrerelease, isTrue);
       expect(
         info.downloadUrl,
-        equals('https://github.com/justabean0/melody/releases/download/v1.2.6-beta.10/app-release.apk'),
+        equals('https://github.com/justabean0/melody/releases/download/v99.1.0-beta.10/app-release.apk'),
       );
     });
 
-    test('Beta mode selects stable 1.2.6 over 1.2.6-beta.10', () async {
+    test('Beta mode selects stable 99.1.0 over 99.1.0-beta.10', () async {
       UpdateService.clientOverride = MockClient((request) async {
         return http.Response(
           jsonEncode([
             {
-              'tag_name': 'v1.2.6-beta.10',
-              'name': 'Melody v1.2.6-beta.10',
+              'tag_name': 'v99.1.0-beta.10',
+              'name': 'Melody v99.1.0-beta.10',
               'prerelease': true,
               'draft': false,
               'assets': [
                 {
                   'name': 'app-release.apk',
                   'browser_download_url':
-                      'https://github.com/justabean0/melody/releases/download/v1.2.6-beta.10/app-release.apk',
+                      'https://github.com/justabean0/melody/releases/download/v99.1.0-beta.10/app-release.apk',
                   'size': 34800000,
                 },
               ],
             },
             {
-              'tag_name': 'v1.2.6',
-              'name': 'Melody v1.2.6',
+              'tag_name': 'v99.1.0',
+              'name': 'Melody v99.1.0',
               'prerelease': false,
               'draft': false,
               'assets': [
                 {
                   'name': 'app-release.apk',
                   'browser_download_url':
-                      'https://github.com/justabean0/melody/releases/download/v1.2.6/app-release.apk',
+                      'https://github.com/justabean0/melody/releases/download/v99.1.0/app-release.apk',
                   'size': 35000000,
                 },
               ],
@@ -325,7 +325,7 @@ void main() {
 
       final info = await UpdateService.checkForUpdate(includeBeta: true);
       expect(info, isNotNull);
-      expect(info!.latestVersion, equals('1.2.6'));
+      expect(info!.latestVersion, equals('99.1.0'));
       expect(info.isPrerelease, isFalse);
     });
   });
