@@ -626,63 +626,79 @@ class _PlayerScreenState extends State<PlayerScreen>
           );
         }
 
-        final double pageWidth = constraints.maxWidth * 0.88 - 12.0;
-        final double maxArtHeight =
-            (constraints.maxHeight * 0.46).clamp(180.0, pageWidth);
-        final double artSide = math.min(pageWidth, maxArtHeight);
+        final double maxArtWidth = math.max(0.0, constraints.maxWidth - 48.0);
+        final double maxArtHeight = math.max(0.0, constraints.maxHeight * 0.48);
+        final double artSide = math.min(maxArtWidth, maxArtHeight);
+        final double topPadding =
+            (constraints.maxHeight * 0.04).clamp(24.0, 36.0);
+        final double headerToSeekGap =
+            (constraints.maxHeight * 0.018).clamp(6.0, 18.0);
+        final double seekToTransportGap =
+            (constraints.maxHeight * 0.03).clamp(12.0, 28.0);
+        final double bottomMargin =
+            (constraints.maxHeight * 0.064).clamp(40.0, 56.0);
 
         return SingleChildScrollView(
           physics: const ClampingScrollPhysics(),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const SizedBox(height: 8),
-
-              // Swipeable Album Cover Artwork Carousel
-              _buildArtworkCarousel(
-                context: context,
-                song: song,
-                playback: playback,
-                colorScheme: colorScheme,
-                height: artSide + 16,
-              ),
-
-              const SizedBox(height: 12),
-
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 24.0),
-                child: Column(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: constraints.maxHeight),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    _buildTrackHeaderAndActions(
+                    SizedBox(height: topPadding),
+
+                    // Swipeable Album Cover Artwork Carousel
+                    _buildArtworkCarousel(
                       context: context,
                       song: song,
-                      displayArtist: displayArtist,
-                      artistNames: artistNames,
-                      activeSpeed: activeSpeed,
                       playback: playback,
-                      theme: theme,
                       colorScheme: colorScheme,
+                      height: artSide,
                     ),
 
-                    const SizedBox(height: 4),
-
-                    _PlayerSeekBarSection(
-                      song: song,
-                      theme: theme,
-                      colorScheme: colorScheme,
-                      formatDuration: _formatDuration,
-                    ),
-
-                    const SizedBox(height: 8),
-
-                    _PlayerTransportControls(colorScheme: colorScheme),
-
-                    const SizedBox(height: 28),
+                    const SizedBox(height: 16),
                   ],
                 ),
-              ),
-            ],
+
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 24.0),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _buildTrackHeaderAndActions(
+                        context: context,
+                        song: song,
+                        displayArtist: displayArtist,
+                        artistNames: artistNames,
+                        activeSpeed: activeSpeed,
+                        playback: playback,
+                        theme: theme,
+                        colorScheme: colorScheme,
+                      ),
+
+                      SizedBox(height: headerToSeekGap),
+
+                      _PlayerSeekBarSection(
+                        song: song,
+                        theme: theme,
+                        colorScheme: colorScheme,
+                        formatDuration: _formatDuration,
+                      ),
+
+                      SizedBox(height: seekToTransportGap),
+
+                      _PlayerTransportControls(colorScheme: colorScheme),
+
+                      SizedBox(height: bottomMargin),
+                    ],
+                  ),
+                ),
+              ],
+            ),
           ),
         );
       },
@@ -714,7 +730,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         }
 
         _artworkPageController ??= PageController(
-          viewportFraction: 0.88,
+          viewportFraction: 1.0,
           initialPage: targetIndex,
         );
 
@@ -758,6 +774,7 @@ class _PlayerScreenState extends State<PlayerScreen>
           child: PageView.builder(
             key: const Key('player_artwork_pageview'),
             controller: _artworkPageController,
+            clipBehavior: Clip.none,
             itemCount: items.length,
             onPageChanged: (newIndex) {
               if (_isProgrammaticPageSync) return;
@@ -768,9 +785,12 @@ class _PlayerScreenState extends State<PlayerScreen>
             },
             itemBuilder: (_, index) {
               return Padding(
-                padding: const EdgeInsets.fromLTRB(6.0, 4.0, 6.0, 12.0),
+                padding: const EdgeInsets.symmetric(horizontal: 24.0),
                 child: Center(
-                  child: _buildArtworkCard(items[index], colorScheme),
+                  child: SizedBox.square(
+                    dimension: height,
+                    child: _buildArtworkCard(items[index], colorScheme),
+                  ),
                 ),
               );
             },

@@ -1044,7 +1044,36 @@ void main() {
 
         final pageViewFinder = find.byKey(const Key('player_artwork_pageview'));
         expect(pageViewFinder, findsOneWidget);
+        final initialPageView = tester.widget<PageView>(pageViewFinder);
+        expect(initialPageView.controller?.viewportFraction, equals(1.0));
+        expect(initialPageView.clipBehavior, equals(Clip.none));
         expect(find.text('First Track'), findsOneWidget);
+
+        // Verify current artwork sits centered with 24dp horizontal alignment and unclipped BoxShadow glow
+        final artworkCards = find.descendant(
+          of: pageViewFinder,
+          matching: find.byType(AspectRatio),
+        );
+        expect(artworkCards, findsOneWidget);
+        final cardRect = tester.getRect(artworkCards.first);
+        expect(cardRect.left, closeTo(24.0, 0.5));
+        expect(cardRect.right, closeTo(412.0 - 24.0, 0.5));
+        expect(cardRect.width, closeTo(cardRect.height, 0.5));
+
+        final cardContainer = tester.widget<Container>(
+          find
+              .descendant(
+                of: artworkCards.first,
+                matching: find.byType(Container),
+              )
+              .first,
+        );
+        final decoration = cardContainer.decoration as BoxDecoration?;
+        expect(decoration?.boxShadow, isNotNull);
+        expect(decoration!.boxShadow!.length, 1);
+        expect(decoration.boxShadow!.first.blurRadius, 32.0);
+        expect(decoration.boxShadow!.first.spreadRadius, 4.0);
+        expect(decoration.boxShadow!.first.offset, const Offset(0, 12));
 
         // Swipe left -> advances to Second Track via in-queue jump/skip (not playSong)
         await tester.fling(pageViewFinder, const Offset(-350, 0), 1000);
@@ -1080,47 +1109,61 @@ void main() {
     );
 
     testWidgets(
-      'renders portrait typography and higher controls cleanly at 1.0x and 1.6x text scale without overflow',
+      'renders balanced portrait layout without bottom void or overflow on standard (411x731) and tall (412x915) viewports at 1.0x and 1.6x text scale',
       (tester) async {
-        for (final scale in [1.0, 1.6]) {
-          tester.view.physicalSize = const Size(360, 780);
-          tester.view.devicePixelRatio = 1.0;
+        const viewports = [
+          Size(411, 731),
+          Size(412, 915),
+        ];
 
-          final playback = _TestPlaybackProvider()
-            ..seed(
-              const Song(
-                id: 'song_scale',
-                title: 'A Very Long Track Title That Wraps Cleanly',
-                artist: 'Featured Artist Name',
-                duration: 245,
-                thumbnailUrl: '',
+        for (final viewport in viewports) {
+          for (final scale in [1.0, 1.6]) {
+            tester.view.physicalSize = viewport;
+            tester.view.devicePixelRatio = 1.0;
+
+            final playback = _TestPlaybackProvider()
+              ..seed(
+                const Song(
+                  id: 'song_scale',
+                  title: 'A Very Long Track Title That Wraps Cleanly',
+                  artist: 'Featured Artist Name',
+                  duration: 245,
+                  thumbnailUrl: '',
+                ),
+              );
+            final library = LibraryProvider();
+            final downloadService = DownloadService.forTesting();
+
+            await tester.pumpWidget(
+              buildPlayerHarness(
+                playback: playback,
+                library: library,
+                downloadService: downloadService,
+                screenSize: viewport,
+                textScale: scale,
               ),
             );
-          final library = LibraryProvider();
-          final downloadService = DownloadService.forTesting();
+            await tester.pump();
 
-          await tester.pumpWidget(
-            buildPlayerHarness(
-              playback: playback,
-              library: library,
-              downloadService: downloadService,
-              screenSize: const Size(360, 780),
-              textScale: scale,
-            ),
-          );
-          await tester.pump();
+            expect(tester.takeException(), isNull);
 
-          expect(tester.takeException(), isNull);
+            final titleText = tester.widget<Text>(
+              find.text('A Very Long Track Title That Wraps Cleanly'),
+            );
+            expect(titleText.style?.fontSize, inInclusiveRange(24.0, 26.0));
+            expect(titleText.style?.fontWeight, FontWeight.w700);
 
-          final titleText = tester.widget<Text>(
-            find.text('A Very Long Track Title That Wraps Cleanly'),
-          );
-          expect(titleText.style?.fontSize, inInclusiveRange(24.0, 26.0));
-          expect(titleText.style?.fontWeight, FontWeight.w700);
+            final artistText =
+                tester.widget<Text>(find.text('Featured Artist Name'));
+            expect(artistText.style?.fontSize, inInclusiveRange(16.0, 17.0));
 
-          final artistText =
-              tester.widget<Text>(find.text('Featured Artist Name'));
-          expect(artistText.style?.fontSize, inInclusiveRange(16.0, 17.0));
+            if (scale == 1.0) {
+              final nextButtonRect =
+                  tester.getRect(find.byTooltip('Next track'));
+              final bottomGap = viewport.height - nextButtonRect.bottom;
+              expect(bottomGap, inInclusiveRange(36.0, 72.0));
+            }
+          }
         }
 
         tester.view.resetPhysicalSize();
