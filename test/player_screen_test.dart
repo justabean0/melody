@@ -31,6 +31,7 @@ class _TestPlaybackProvider extends ChangeNotifier implements PlaybackProvider {
   bool _isShuffle = false;
   double lastSpeed = 1.0;
   int clearQueueCalls = 0;
+  int playSongCalls = 0;
 
   void seed(Song song, {List<Song>? queue, int currentIndex = 0}) {
     _currentSong = song;
@@ -71,6 +72,7 @@ class _TestPlaybackProvider extends ChangeNotifier implements PlaybackProvider {
     List<Song>? contextQueue,
     int? startIndex,
   }) async {
+    playSongCalls++;
     _currentSong = song;
     if (contextQueue != null) {
       _queue = List.of(contextQueue);
@@ -89,10 +91,22 @@ class _TestPlaybackProvider extends ChangeNotifier implements PlaybackProvider {
   }
 
   @override
-  Future<void> playNext() async {}
+  Future<void> playNext() async {
+    if (_currentIndex + 1 < _queue.length) {
+      _currentIndex += 1;
+      _currentSong = _queue[_currentIndex];
+      notifyListeners();
+    }
+  }
 
   @override
-  Future<void> playPrevious() async {}
+  Future<void> playPrevious() async {
+    if (_currentIndex > 0) {
+      _currentIndex -= 1;
+      _currentSong = _queue[_currentIndex];
+      notifyListeners();
+    }
+  }
 
   @override
   Future<void> seek(Duration position) async {
@@ -927,6 +941,183 @@ void main() {
           find.text('Could not load artist page for Unresolved Acoustic Artist.'),
           findsOneWidget,
         );
+      },
+    );
+
+    testWidgets(
+      'blocks horizontal TabBarView swipe to Lyrics while allowing Lyrics tab tap',
+      (tester) async {
+        tester.view.physicalSize = const Size(412, 915);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() => tester.view.resetPhysicalSize());
+        addTearDown(() => tester.view.resetDevicePixelRatio());
+
+        final playback = _TestPlaybackProvider()
+          ..seed(
+            const Song(
+              id: 'song_tab_guard',
+              title: 'Channa Mereya',
+              artist: 'Arijit Singh',
+              duration: 289,
+              thumbnailUrl: '',
+            ),
+          );
+        final library = LibraryProvider();
+        final downloadService = DownloadService.forTesting();
+
+        await tester.pumpWidget(
+          buildPlayerHarness(
+            playback: playback,
+            library: library,
+            downloadService: downloadService,
+          ),
+        );
+        await tester.pump();
+
+        final tabBarView = tester.widget<TabBarView>(find.byType(TabBarView));
+        expect(tabBarView.physics, isA<NeverScrollableScrollPhysics>());
+
+        // Horizontal swipe on the lower player controls area should NOT switch to Lyrics
+        await tester.drag(find.byType(Slider), const Offset(-300, 0));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('player_artwork_pageview')), findsOneWidget);
+
+        // Tapping the Lyrics tab DOES switch to Lyrics
+        await tester.tap(
+          find.descendant(
+            of: find.byType(TabBar),
+            matching: find.text('Lyrics'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('player_artwork_pageview')), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'swipes artwork PageView to skip tracks and guards programmatic PageController sync',
+      (tester) async {
+        tester.view.physicalSize = const Size(412, 915);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() => tester.view.resetPhysicalSize());
+        addTearDown(() => tester.view.resetDevicePixelRatio());
+
+        const song1 = Song(
+          id: 'q_1',
+          title: 'First Track',
+          artist: 'Artist One',
+          duration: 200,
+          thumbnailUrl: '',
+        );
+        const song2 = Song(
+          id: 'q_2',
+          title: 'Second Track',
+          artist: 'Artist Two',
+          duration: 210,
+          thumbnailUrl: '',
+        );
+        const song3 = Song(
+          id: 'q_3',
+          title: 'Third Track',
+          artist: 'Artist Three',
+          duration: 220,
+          thumbnailUrl: '',
+        );
+
+        final playback = _TestPlaybackProvider()
+          ..seed(song1, queue: [song1, song2, song3], currentIndex: 0);
+        final library = LibraryProvider();
+        final downloadService = DownloadService.forTesting();
+
+        await tester.pumpWidget(
+          buildPlayerHarness(
+            playback: playback,
+            library: library,
+            downloadService: downloadService,
+          ),
+        );
+        await tester.pump();
+
+        final pageViewFinder = find.byKey(const Key('player_artwork_pageview'));
+        expect(pageViewFinder, findsOneWidget);
+        expect(find.text('First Track'), findsOneWidget);
+
+        // Swipe left -> advances to Second Track
+        await tester.fling(pageViewFinder, const Offset(-350, 0), 1000);
+        await tester.pumpAndSettle();
+
+        expect(playback.currentIndex, 1);
+        expect(playback.currentSong?.id, 'q_2');
+        expect(playback.playSongCalls, 1);
+        expect(find.text('Second Track'), findsOneWidget);
+
+        // Swipe right -> returns to First Track
+        await tester.fling(pageViewFinder, const Offset(350, 0), 1000);
+        await tester.pumpAndSettle();
+
+        expect(playback.currentIndex, 0);
+        expect(playback.currentSong?.id, 'q_1');
+        expect(playback.playSongCalls, 2);
+        expect(find.text('First Track'), findsOneWidget);
+
+        // Programmatic advance via Next button syncs PageView without double-firing playSong
+        await tester.tap(find.byTooltip('Next track'));
+        await tester.pumpAndSettle();
+
+        expect(playback.currentIndex, 1);
+        expect(playback.currentSong?.id, 'q_2');
+        expect(playback.playSongCalls, 2);
+        final pageView = tester.widget<PageView>(pageViewFinder);
+        expect(pageView.controller?.page?.round(), 1);
+      },
+    );
+
+    testWidgets(
+      'renders portrait typography and higher controls cleanly at 1.0x and 1.6x text scale without overflow',
+      (tester) async {
+        for (final scale in [1.0, 1.6]) {
+          tester.view.physicalSize = const Size(360, 780);
+          tester.view.devicePixelRatio = 1.0;
+
+          final playback = _TestPlaybackProvider()
+            ..seed(
+              const Song(
+                id: 'song_scale',
+                title: 'A Very Long Track Title That Wraps Cleanly',
+                artist: 'Featured Artist Name',
+                duration: 245,
+                thumbnailUrl: '',
+              ),
+            );
+          final library = LibraryProvider();
+          final downloadService = DownloadService.forTesting();
+
+          await tester.pumpWidget(
+            buildPlayerHarness(
+              playback: playback,
+              library: library,
+              downloadService: downloadService,
+              screenSize: const Size(360, 780),
+              textScale: scale,
+            ),
+          );
+          await tester.pump();
+
+          expect(tester.takeException(), isNull);
+
+          final titleText = tester.widget<Text>(
+            find.text('A Very Long Track Title That Wraps Cleanly'),
+          );
+          expect(titleText.style?.fontSize, inInclusiveRange(24.0, 26.0));
+          expect(titleText.style?.fontWeight, FontWeight.w700);
+
+          final artistText =
+              tester.widget<Text>(find.text('Featured Artist Name'));
+          expect(artistText.style?.fontSize, inInclusiveRange(16.0, 17.0));
+        }
+
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
       },
     );
   });

@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:provider/provider.dart';
@@ -26,6 +27,10 @@ class _PlayerScreenState extends State<PlayerScreen>
     with SingleTickerProviderStateMixin {
   late TabController _tabController;
   late DownloadService _downloadService;
+  PageController? _artworkPageController;
+  bool _isProgrammaticPageSync = false;
+  int _lastSyncedQueueIndex = -1;
+  List<String> _lastSyncedQueueIds = const [];
   String? _activeSongId;
   double _playbackSpeed = 1.0;
   bool _isResolvingArtist = false;
@@ -50,6 +55,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   @override
   void dispose() {
+    _artworkPageController?.dispose();
     _tabController.dispose();
     super.dispose();
   }
@@ -526,6 +532,7 @@ class _PlayerScreenState extends State<PlayerScreen>
                   bottom: true,
                   child: TabBarView(
                     controller: _tabController,
+                    physics: const NeverScrollableScrollPhysics(),
                     children: [
                       _buildPlayerView(
                         playerCtx,
@@ -619,49 +626,170 @@ class _PlayerScreenState extends State<PlayerScreen>
           );
         }
 
-        return Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24.0),
+        final double pageWidth = constraints.maxWidth * 0.88 - 12.0;
+        final double maxArtHeight =
+            (constraints.maxHeight * 0.46).clamp(180.0, pageWidth);
+        final double artSide = math.min(pageWidth, maxArtHeight);
+
+        return SingleChildScrollView(
+          physics: const ClampingScrollPhysics(),
           child: Column(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              // Album Cover Artwork
-              Expanded(
-                child: Center(
-                  child: _buildArtworkCard(song, colorScheme),
-                ),
-              ),
-
-              const SizedBox(height: 16),
-
-              _buildTrackHeaderAndActions(
-                context: context,
-                song: song,
-                displayArtist: displayArtist,
-                artistNames: artistNames,
-                activeSpeed: activeSpeed,
-                playback: playback,
-                theme: theme,
-                colorScheme: colorScheme,
-              ),
-
-              const SizedBox(height: 4),
-
-              _PlayerSeekBarSection(
-                song: song,
-                theme: theme,
-                colorScheme: colorScheme,
-                formatDuration: _formatDuration,
-              ),
-
               const SizedBox(height: 8),
 
-              _PlayerTransportControls(colorScheme: colorScheme),
+              // Swipeable Album Cover Artwork Carousel
+              _buildArtworkCarousel(
+                context: context,
+                song: song,
+                playback: playback,
+                colorScheme: colorScheme,
+                height: artSide + 16,
+              ),
 
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
+
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 24.0),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _buildTrackHeaderAndActions(
+                      context: context,
+                      song: song,
+                      displayArtist: displayArtist,
+                      artistNames: artistNames,
+                      activeSpeed: activeSpeed,
+                      playback: playback,
+                      theme: theme,
+                      colorScheme: colorScheme,
+                    ),
+
+                    const SizedBox(height: 4),
+
+                    _PlayerSeekBarSection(
+                      song: song,
+                      theme: theme,
+                      colorScheme: colorScheme,
+                      formatDuration: _formatDuration,
+                    ),
+
+                    const SizedBox(height: 8),
+
+                    _PlayerTransportControls(colorScheme: colorScheme),
+
+                    const SizedBox(height: 28),
+                  ],
+                ),
+              ),
             ],
           ),
         );
       },
     );
+  }
+
+  Widget _buildArtworkCarousel({
+    required BuildContext context,
+    required Song song,
+    required PlaybackProvider playback,
+    required ColorScheme colorScheme,
+    required double height,
+  }) {
+    return Selector<PlaybackProvider, ({List<Song> queue, int currentIndex})>(
+      selector: (_, p) => (queue: p.queue, currentIndex: p.currentIndex),
+      shouldRebuild: (prev, next) =>
+          prev.currentIndex != next.currentIndex ||
+          !_sameQueueIds(prev.queue, next.queue),
+      builder: (ctx, state, _) {
+        final items = state.queue.isNotEmpty ? state.queue : <Song>[song];
+        int targetIndex = 0;
+        if (state.queue.isNotEmpty &&
+            state.currentIndex >= 0 &&
+            state.currentIndex < state.queue.length) {
+          targetIndex = state.currentIndex;
+        } else {
+          final foundIdx = items.indexWhere((s) => s.id == song.id);
+          if (foundIdx >= 0) targetIndex = foundIdx;
+        }
+
+        _artworkPageController ??= PageController(
+          viewportFraction: 0.88,
+          initialPage: targetIndex,
+        );
+
+        final currentIds = items.map((s) => s.id).toList(growable: false);
+        final queueChanged = currentIds.length != _lastSyncedQueueIds.length ||
+            !_listEquals(currentIds, _lastSyncedQueueIds);
+        final needsAttachSync = !(_artworkPageController?.hasClients ?? false);
+        if (targetIndex != _lastSyncedQueueIndex || queueChanged || needsAttachSync) {
+          _lastSyncedQueueIndex = targetIndex;
+          _lastSyncedQueueIds = currentIds;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            final controller = _artworkPageController;
+            if (controller == null || !controller.hasClients) return;
+            final currentPage = controller.page?.round();
+            if (currentPage == targetIndex) return;
+            _isProgrammaticPageSync = true;
+            final distance =
+                currentPage != null ? (currentPage - targetIndex).abs() : 0;
+            if (!needsAttachSync &&
+                distance <= 1 &&
+                !MediaQuery.disableAnimationsOf(context)) {
+              controller
+                  .animateToPage(
+                    targetIndex,
+                    duration: const Duration(milliseconds: 280),
+                    curve: Curves.easeOutCubic,
+                  )
+                  .whenComplete(() {
+                _isProgrammaticPageSync = false;
+              });
+            } else {
+              controller.jumpToPage(targetIndex);
+              _isProgrammaticPageSync = false;
+            }
+          });
+        }
+
+        return SizedBox(
+          height: height,
+          child: PageView.builder(
+            key: const Key('player_artwork_pageview'),
+            controller: _artworkPageController,
+            itemCount: items.length,
+            onPageChanged: (newIndex) {
+              if (_isProgrammaticPageSync) return;
+              if (newIndex == targetIndex) return;
+              if (newIndex < 0 || newIndex >= items.length) return;
+              _lastSyncedQueueIndex = newIndex;
+              playback.playSong(
+                items[newIndex],
+                contextQueue: state.queue.isNotEmpty ? state.queue : items,
+                startIndex: newIndex,
+              );
+            },
+            itemBuilder: (_, index) {
+              return Padding(
+                padding: const EdgeInsets.fromLTRB(6.0, 4.0, 6.0, 12.0),
+                child: Center(
+                  child: _buildArtworkCard(items[index], colorScheme),
+                ),
+              );
+            },
+          ),
+        );
+      },
+    );
+  }
+
+  static bool _listEquals(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (int i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
   }
 
   Widget _buildArtworkCard(Song song, ColorScheme colorScheme) {
@@ -748,7 +876,11 @@ class _PlayerScreenState extends State<PlayerScreen>
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
             style: theme.textTheme.headlineSmall?.copyWith(
-              fontWeight: FontWeight.bold,
+              fontSize: 25,
+              height: 1.2,
+              fontWeight: FontWeight.w700,
+              color: colorScheme.onSurface,
+              letterSpacing: -0.2,
             ),
           ),
         ),
@@ -787,6 +919,8 @@ class _PlayerScreenState extends State<PlayerScreen>
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: theme.textTheme.titleMedium?.copyWith(
+                                fontSize: 16.5,
+                                fontWeight: FontWeight.w500,
                                 color: colorScheme.onSurfaceVariant,
                               ),
                             ),
