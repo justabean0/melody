@@ -9,6 +9,7 @@ import 'anti_bot_service.dart';
 import 'audio_cache_service.dart';
 import 'database_service.dart';
 import 'download_service.dart';
+import 'local_audio_service.dart';
 import 'log_service.dart';
 import 'recommendation_service.dart';
 import 'stream_resolver_service.dart';
@@ -18,17 +19,30 @@ enum MelodyLoopMode { off, all, one }
 class MelodyAudioService {
   static MelodyAudioService? _instance;
   factory MelodyAudioService() => _instance ??= MelodyAudioService._internal();
-  MelodyAudioService._internal() : _player = AudioPlayer();
+  MelodyAudioService._internal()
+      : _player = AudioPlayer(),
+        _localAudioOverride = null,
+        _downloadServiceOverride = null;
 
   static void flushActiveListeningStats() {
     _instance?.flushListeningStats();
   }
 
   @visibleForTesting
-  MelodyAudioService.forTesting({AudioPlayer? player})
-      : _player = player ?? AudioPlayer();
+  MelodyAudioService.forTesting({
+    AudioPlayer? player,
+    LocalAudioService? localAudioService,
+    DownloadService? downloadService,
+  })  : _player = player ?? AudioPlayer(),
+        _localAudioOverride = localAudioService,
+        _downloadServiceOverride = downloadService;
 
   final AudioPlayer _player;
+  final LocalAudioService? _localAudioOverride;
+  final DownloadService? _downloadServiceOverride;
+
+  LocalAudioService get _localAudio => _localAudioOverride ?? LocalAudioService();
+  DownloadService get _downloadService => _downloadServiceOverride ?? DownloadService();
 
   AudioPlayer get player => _player;
 
@@ -68,6 +82,7 @@ class MelodyAudioService {
   int? _watchdogArmedToken;
   bool _startupStallRetriedForCurrentTrack = false;
   bool _hasHadPlaybackProgress = false;
+  bool _currentPlaybackUsedLocalUri = false;
   String? _lastPrefetchedQueueTargetKey;
   String? _lastProgressPrewarmKey;
 
@@ -558,16 +573,37 @@ class MelodyAudioService {
     );
   }
 
-  String? _resolvePlayableLocalUri(Song song) {
+  ({String uri, LocalAudioMatch? match})? _lookupLocalSourceSync(Song song) {
     final direct = song.localUri?.trim();
     if (direct != null && direct.isNotEmpty) {
-      return direct;
+      return (uri: direct, match: null);
     }
-    final downloaded = DownloadService().localUriFor(song);
-    if (downloaded != null && downloaded.trim().isNotEmpty) {
-      return downloaded.trim();
+    final indexMatch = _localAudio.lookupMatch(song);
+    if (indexMatch != null && indexMatch.contentUri.trim().isNotEmpty) {
+      return (uri: indexMatch.contentUri.trim(), match: indexMatch);
+    }
+    if (_localAudioOverride == null || _downloadServiceOverride != null) {
+      final downloaded = _downloadService.cachedLocalUriFor(song);
+      if (downloaded != null && downloaded.trim().isNotEmpty) {
+        return (uri: downloaded.trim(), match: null);
+      }
     }
     return null;
+  }
+
+  String? _resolvePlayableLocalUri(Song song) => _lookupLocalSourceSync(song)?.uri;
+
+  void _evictStaleLocalCandidate(
+    Song song,
+    ({String uri, LocalAudioMatch? match}) candidate,
+  ) {
+    if (candidate.match != null) {
+      _localAudio.evictLocalMatch(song, candidate.match!);
+    }
+    if (!song.isLocal &&
+        _downloadService.cachedLocalUriFor(song) == candidate.uri) {
+      unawaited(_downloadService.removeDownload(song.id));
+    }
   }
 
   void _logPlayerException(dynamic error, String url) {
@@ -793,6 +829,43 @@ class MelodyAudioService {
     }
   }
 
+  /// Loads [source], applies speed/audio-session settings, and starts playback.
+  /// Returns false if cancelled/disposed/paused before playback started.
+  Future<bool> _prepareAndStartSource(
+    AudioSource source, {
+    required Duration timeout,
+    required int opToken,
+    Duration? initialPosition,
+    String errorLabel = 'AudioPlayer play execution error',
+  }) async {
+    await _player
+        .setAudioSource(source, initialPosition: initialPosition)
+        .timeout(timeout);
+    _hasHandledCompletion = false;
+    if ((_playbackSpeed - 1.0).abs() > 0.01) {
+      try {
+        await _player.setSpeed(_playbackSpeed);
+      } catch (_) {}
+    }
+
+    if (_isDisposed || opToken != _playOperationToken || _isPausedByUser) {
+      try {
+        await _player.pause();
+      } catch (_) {}
+      return false;
+    }
+
+    try {
+      final session = await AudioSession.instance;
+      await session.setActive(true);
+    } catch (_) {}
+
+    unawaited(_player.play().catchError((e) {
+      LogService.error('$errorLabel: $e', tag: 'AudioPlayer');
+    }));
+    return true;
+  }
+
   Future<void> _playCurrent({int? token}) async {
     _captureListeningProgress(_player.position, maxDeltaMs: 5000);
     _flushListeningTime(resetRemainder: true);
@@ -802,6 +875,7 @@ class MelodyAudioService {
     _cancelStartupStallWatchdog();
     _startupStallRetriedForCurrentTrack = false;
     _hasHadPlaybackProgress = false;
+    _currentPlaybackUsedLocalUri = false;
     _lastPrefetchedQueueTargetKey = null;
     _lastProgressPrewarmKey = null;
     _isPausedByUser = false;
@@ -864,37 +938,56 @@ class MelodyAudioService {
     );
 
     try {
-      final localUri = _resolvePlayableLocalUri(_currentSong!);
-      if (localUri != null) {
-        final localSource = _createAudioSource(localUri);
-        await _player.setAudioSource(localSource).timeout(const Duration(seconds: 8));
-        _hasHandledCompletion = false;
-        if ((_playbackSpeed - 1.0).abs() > 0.01) {
+      bool playedLocally = false;
+      final localCandidate = _lookupLocalSourceSync(_currentSong!);
+      if (localCandidate != null) {
+        final readable = await _localAudio.isLocalUriReadable(localCandidate.uri);
+        if (_isDisposed || opToken != _playOperationToken || _isPausedByUser) return;
+        if (readable) {
           try {
-            await _player.setSpeed(_playbackSpeed);
-          } catch (_) {}
+            _currentPlaybackUsedLocalUri = true;
+            final localSource = _createAudioSource(localCandidate.uri);
+            final started = await _prepareAndStartSource(
+              localSource,
+              timeout: const Duration(seconds: 8),
+              opToken: opToken,
+              errorLabel: 'AudioPlayer local play execution error',
+            );
+            if (!started) return;
+
+            _triggerNextTrackPrefetch();
+            _scheduleAutoplayPrefetchIfNeeded(_currentSong!, opToken);
+            _updateNotification();
+            playedLocally = true;
+          } catch (localErr) {
+            _currentPlaybackUsedLocalUri = false;
+            try {
+              await _player.stop();
+            } catch (_) {}
+            LogService.warning(
+              'Local URI playback failed for ${_currentSong!.id} (${localCandidate.uri}): $localErr',
+              tag: 'AudioPlayer',
+            );
+            _evictStaleLocalCandidate(_currentSong!, localCandidate);
+            if (_currentSong!.isLocal || _currentSong!.id.startsWith('local_')) {
+              rethrow;
+            }
+          }
+        } else {
+          _currentPlaybackUsedLocalUri = false;
+          LogService.warning(
+            'Local URI missing/unreadable for ${_currentSong!.id} (${localCandidate.uri}); evicting stale entry and falling back to online stream',
+            tag: 'AudioPlayer',
+          );
+          _evictStaleLocalCandidate(_currentSong!, localCandidate);
+          if (_currentSong!.isLocal || _currentSong!.id.startsWith('local_')) {
+            throw StateError('Local audio file is no longer readable: ${localCandidate.uri}');
+          }
         }
+      }
 
-        if (opToken != _playOperationToken || _isPausedByUser) {
-          try {
-            await _player.pause();
-          } catch (_) {}
-          return;
-        }
-
-        try {
-          final session = await AudioSession.instance;
-          await session.setActive(true);
-        } catch (_) {}
-
-        unawaited(_player.play().catchError((e) {
-          LogService.error('AudioPlayer local play execution error: $e', tag: 'AudioPlayer');
-        }));
-
-        _triggerNextTrackPrefetch();
-        _scheduleAutoplayPrefetchIfNeeded(_currentSong!, opToken);
-        _updateNotification();
-      } else {
+      if (!playedLocally) {
+        _currentPlaybackUsedLocalUri = false;
         // 1. Resolve audio stream with instant cache check & hybrid fast path
         String streamUrl = await _resolveStreamUrl(
           _currentSong!,
@@ -905,32 +998,16 @@ class MelodyAudioService {
 
         // 2. Local Disk Cache & 5s Head Proxy mapping
         String playableUrl = AudioCacheService.getPlayableUrl(_currentSong!.id, streamUrl);
+        final usingLocalHeadProxy = playableUrl != streamUrl;
 
         try {
           final source = _createAudioSource(playableUrl);
-          await _player.setAudioSource(source).timeout(const Duration(seconds: 8));
-          _hasHandledCompletion = false;
-          if ((_playbackSpeed - 1.0).abs() > 0.01) {
-            try {
-              await _player.setSpeed(_playbackSpeed);
-            } catch (_) {}
-          }
-
-          if (_isDisposed || opToken != _playOperationToken || _isPausedByUser) {
-            try {
-              await _player.pause();
-            } catch (_) {}
-            return;
-          }
-
-          try {
-            final session = await AudioSession.instance;
-            await session.setActive(true);
-          } catch (_) {}
-
-          unawaited(_player.play().catchError((e) {
-            LogService.error('AudioPlayer play execution error: $e', tag: 'AudioPlayer');
-          }));
+          final started = await _prepareAndStartSource(
+            source,
+            timeout: const Duration(seconds: 8),
+            opToken: opToken,
+          );
+          if (!started) return;
           if (_player.processingState == ProcessingState.buffering) {
             _armStartupStallWatchdogIfNeeded(ProcessingState.buffering);
           }
@@ -943,60 +1020,71 @@ class MelodyAudioService {
           _logPlayerException(playError, streamUrl);
 
           if (_isDisposed || opToken != _playOperationToken || _isPausedByUser) return;
-          LogService.warning(
-            'Optimistic source preparation failed ($playError). Retrying with safe direct stream (skipping proxy)...',
-            tag: 'AudioPlayer',
-          );
-          debugPrint('Optimistic play error ($playError). Retrying with safe direct stream (skipping proxy)...');
-          if (playError is! TimeoutException) {
-            StreamResolverService.invalidateCache(_currentSong!.id);
+          await AudioCacheService.evict(_currentSong!.id);
+
+          bool recoveredDirectSameUrl = false;
+          if (usingLocalHeadProxy) {
+            LogService.warning(
+              'Head proxy preparation failed ($playError). Retrying resolved stream directly...',
+              tag: 'AudioPlayer',
+            );
+            try {
+              final directSource = _createAudioSource(streamUrl);
+              final started = await _prepareAndStartSource(
+                directSource,
+                timeout: const Duration(seconds: 8),
+                opToken: opToken,
+                errorLabel: 'AudioPlayer direct play execution error',
+              );
+              if (!started) return;
+              recoveredDirectSameUrl = true;
+            } catch (_) {
+              try {
+                await _player.stop();
+              } catch (_) {}
+            }
           }
-          AudioCacheService.evict(_currentSong!.id);
 
-          // Safe fallback retry with direct resolved stream (bypassing local proxy and companion proxy)
-          streamUrl = await _resolveStreamUrl(
-            _currentSong!,
-            optimistic: false,
-            skipCompanionProxy: true,
-          );
-          if (_isDisposed || opToken != _playOperationToken || _isPausedByUser) return;
-
-          final directFallbackSource = _createAudioSource(streamUrl);
-
-          try {
-            await _player.setAudioSource(directFallbackSource).timeout(const Duration(seconds: 10));
-            _hasHandledCompletion = false;
-            if ((_playbackSpeed - 1.0).abs() > 0.01) {
-              try {
-                await _player.setSpeed(_playbackSpeed);
-              } catch (_) {}
-            }
-            if (_isDisposed || opToken != _playOperationToken || _isPausedByUser) {
-              try {
-                await _player.pause();
-              } catch (_) {}
-              return;
+          if (!recoveredDirectSameUrl) {
+            LogService.warning(
+              'Optimistic source preparation failed ($playError). Retrying with safe direct stream (skipping proxy)...',
+              tag: 'AudioPlayer',
+            );
+            debugPrint('Optimistic play error ($playError). Retrying with safe direct stream (skipping proxy)...');
+            if (playError is! TimeoutException) {
+              StreamResolverService.invalidateCache(_currentSong!.id);
             }
 
-            try {
-              final session = await AudioSession.instance;
-              await session.setActive(true);
-            } catch (_) {}
-
-            unawaited(_player.play().catchError((e) {
-              LogService.error('AudioPlayer fallback play execution error: $e', tag: 'AudioPlayer');
-            }));
-          } catch (fallbackError) {
-            // Immediately cancel native ExoPlayer on fallback timeout or error
-            try {
-              await _player.stop();
-            } catch (_) {}
-
-            _logPlayerException(fallbackError, streamUrl);
-            StreamResolverService.invalidateCache(_currentSong!.id);
-
+            // Safe fallback retry with direct resolved stream (bypassing local proxy and companion proxy)
+            streamUrl = await _resolveStreamUrl(
+              _currentSong!,
+              optimistic: false,
+              skipCompanionProxy: true,
+            );
             if (_isDisposed || opToken != _playOperationToken || _isPausedByUser) return;
-            rethrow;
+
+            final directFallbackSource = _createAudioSource(streamUrl);
+
+            try {
+              final started = await _prepareAndStartSource(
+                directFallbackSource,
+                timeout: const Duration(seconds: 10),
+                opToken: opToken,
+                errorLabel: 'AudioPlayer fallback play execution error',
+              );
+              if (!started) return;
+            } catch (fallbackError) {
+              // Immediately cancel native ExoPlayer on fallback timeout or error
+              try {
+                await _player.stop();
+              } catch (_) {}
+
+              _logPlayerException(fallbackError, streamUrl);
+              StreamResolverService.invalidateCache(_currentSong!.id);
+
+              if (_isDisposed || opToken != _playOperationToken || _isPausedByUser) return;
+              rethrow;
+            }
           }
         }
 
@@ -1310,6 +1398,7 @@ class MelodyAudioService {
     _cancelStartupStallWatchdog();
     _startupStallRetriedForCurrentTrack = false;
     _hasHadPlaybackProgress = false;
+    _currentPlaybackUsedLocalUri = false;
     _lastPrefetchedQueueTargetKey = null;
     _lastProgressPrewarmKey = null;
     _queue
@@ -1354,13 +1443,16 @@ class MelodyAudioService {
   }
 
   bool _isLocalTrack(Song song) {
+    if (identical(song, _currentSong) && _currentPlaybackUsedLocalUri) {
+      return true;
+    }
     final direct = song.localUri?.trim() ?? '';
     if (direct.startsWith('content://') || direct.startsWith('file://')) {
       return true;
     }
     return song.isLocal ||
         song.hasLocalSource ||
-        _resolvePlayableLocalUri(song) != null;
+        _lookupLocalSourceSync(song) != null;
   }
 
   void _maybeTriggerProgressPrewarm(Duration pos) {
@@ -1431,7 +1523,8 @@ class MelodyAudioService {
       return;
     }
 
-    final isLocalTrack = _currentSong != null && _resolvePlayableLocalUri(_currentSong!) != null;
+    final isLocalTrack = _currentPlaybackUsedLocalUri ||
+        (_currentSong != null && _resolvePlayableLocalUri(_currentSong!) != null);
 
     // Detect premature track completion during active playback (remote streams only)
     if (!isLocalTrack &&
@@ -1764,7 +1857,8 @@ class MelodyAudioService {
     try {
       await _player.seek(position);
     } catch (e) {
-      if (_currentSong != null && _resolvePlayableLocalUri(_currentSong!) != null) {
+      if (_currentPlaybackUsedLocalUri ||
+          (_currentSong != null && _resolvePlayableLocalUri(_currentSong!) != null)) {
         LogService.warning('AudioService: Local track seek error ($e)', tag: 'AudioPlayer');
         return;
       }
@@ -1787,11 +1881,22 @@ class MelodyAudioService {
       _isLoading = true;
       _stateChangeController.add(null);
 
-      final localUri = _resolvePlayableLocalUri(_currentSong!);
+      final localCandidate = _lookupLocalSourceSync(_currentSong!);
+      String? verifiedLocalUri;
+      if (localCandidate != null) {
+        final readable = await _localAudio.isLocalUriReadable(localCandidate.uri);
+        if (readable) {
+          verifiedLocalUri = localCandidate.uri;
+        } else {
+          _evictStaleLocalCandidate(_currentSong!, localCandidate);
+        }
+      }
       final String directUrl;
-      if (localUri != null) {
-        directUrl = localUri;
+      if (verifiedLocalUri != null) {
+        _currentPlaybackUsedLocalUri = true;
+        directUrl = verifiedLocalUri;
       } else {
+        _currentPlaybackUsedLocalUri = false;
         StreamResolverService.invalidateCache(_currentSong!.id);
         directUrl = await StreamResolverService.resolveAudioStreamUrl(
           _currentSong!.id,
@@ -1835,7 +1940,7 @@ class MelodyAudioService {
         } catch (_) {}
 
         _logPlayerException(pe, directUrl);
-        if (localUri == null) {
+        if (verifiedLocalUri == null) {
           StreamResolverService.invalidateCache(_currentSong!.id);
         }
         rethrow;

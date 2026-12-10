@@ -12,6 +12,7 @@ import 'services/audio_cache_service.dart';
 import 'services/audio_service.dart';
 import 'services/database_service.dart';
 import 'services/download_service.dart';
+import 'services/local_audio_service.dart';
 import 'services/log_service.dart';
 import 'services/playlist_transfer_service.dart';
 import 'services/stream_resolver_service.dart';
@@ -69,6 +70,7 @@ void main() async {
   await AudioCacheService.init();
   DownloadService().restorePersistedDownloads();
   unawaited(DownloadService().reconcileWithMediaStore());
+  unawaited(LocalAudioService().refreshStartupIndexIfPermitted());
   unawaited(StreamResolverService.initInstances());
 
   runApp(

@@ -136,6 +136,7 @@ class DownloadService extends ChangeNotifier {
         filePath: contentUri,
       );
     }
+    _localAudio.indexPersistedDownloads(saved);
     notifyListeners();
   }
 
@@ -205,12 +206,16 @@ class DownloadService extends ChangeNotifier {
 
     if (changed) {
       await DatabaseService.replaceDownloadedTrackRecords(reconciled);
+      _localAudio.indexPersistedDownloads(reconciled);
+      unawaited(DatabaseService.repairBadMetadataHistory());
       notifyListeners();
+    } else {
+      _localAudio.indexPersistedDownloads(reconciled);
     }
   }
 
-  /// Matches an arbitrary [song] against already scanned or persisted `Music/Melody/` tracks.
-  String? localUriFor(Song song) {
+  /// Matches an arbitrary [song] against in-memory download/local maps in O(1) without disk/JSON I/O.
+  String? cachedLocalUriFor(Song song) {
     if (song.localUri != null && song.localUri!.trim().isNotEmpty) {
       return song.localUri;
     }
@@ -224,6 +229,15 @@ class DownloadService extends ChangeNotifier {
     final mapped = _songToContentUri[song.id];
     if (mapped != null && mapped.isNotEmpty) {
       return mapped;
+    }
+    return _localAudio.lookupMatch(song)?.contentUri;
+  }
+
+  /// Matches an arbitrary [song] against already scanned or persisted `Music/Melody/` tracks.
+  String? localUriFor(Song song) {
+    final fast = cachedLocalUriFor(song);
+    if (fast != null && fast.isNotEmpty) {
+      return fast;
     }
 
     final persisted = DatabaseService.getDownloadedTracks();
@@ -504,9 +518,22 @@ class DownloadService extends ChangeNotifier {
         displayName: saved.displayName,
         title: song.title,
         artist: song.artist,
+        thumbnailUrl: song.thumbnailUrl,
+        durationSeconds: song.duration,
+        album: song.album,
+        artistId: song.artistId,
+        filePath: saved.filePath,
       );
       _songToContentUri[song.id] = saved.contentUri;
       _songToDisplayName[song.id] = saved.displayName;
+      _localAudio.registerDownloadMatch(
+        songId: song.id,
+        contentUri: saved.contentUri,
+        title: song.title,
+        artist: song.artist,
+        thumbnailUrl: song.thumbnailUrl,
+        durationSeconds: song.duration,
+      );
 
       return saved.contentUri;
     } finally {
@@ -590,6 +617,7 @@ class DownloadService extends ChangeNotifier {
     final removedState = _states.remove(songId);
     final removedUri = _songToContentUri.remove(songId);
     _songToDisplayName.remove(songId);
+    _localAudio.removeDownloadMatch(songId);
     await DatabaseService.removeDownloadedTrackRecord(songId);
     if (removedState != null || removedUri != null) {
       notifyListeners();

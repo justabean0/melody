@@ -153,6 +153,29 @@ object LocalAudioHandler {
                         result.error("SETTINGS_ERROR", e.message, null)
                     }
                 }
+                "isUriReadable" -> {
+                    val rawUri = call.argument<String>("uri")
+                    if (rawUri.isNullOrBlank()) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    ioExecutor.execute {
+                        val readable = try {
+                            val uri = Uri.parse(rawUri)
+                            if (uri.scheme == "file") {
+                                val path = uri.path
+                                !path.isNullOrEmpty() && File(path).let { it.exists() && it.length() > 0L }
+                            } else {
+                                appContext.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                                    afd.length != 0L
+                                } ?: false
+                            }
+                        } catch (_: Exception) {
+                            false
+                        }
+                        mainHandler.post { result.success(readable) }
+                    }
+                }
                 "scanLocalAudio" -> {
                     val melodyOnly = call.argument<Boolean>("melodyOnly") ?: false
                     ioExecutor.execute {
@@ -224,6 +247,67 @@ object LocalAudioHandler {
         return true
     }
 
+    private val audioExtRegex =
+        Regex("""\.(?:m4a|mp3|webm|ogg|opus|flac|wav|aac|m4b|wma|alac|aiff|3gp)$""", RegexOption.IGNORE_CASE)
+
+    private fun isUnknownArtistValue(raw: String?): Boolean {
+        val trimmed = raw?.trim()?.lowercase(Locale.ROOT) ?: ""
+        return trimmed.isEmpty() ||
+            trimmed == "<unknown>" ||
+            trimmed == "unknown" ||
+            trimmed == "unknown artist"
+    }
+
+    private fun stripAudioExtension(raw: String): String {
+        return raw.trim().replace(audioExtRegex, "").trim()
+    }
+
+    private fun parseFallbackTitleArtist(
+        rawTitle: String?,
+        rawArtist: String?,
+        rawDisplayName: String?
+    ): Pair<String, String> {
+        val cleanTitleInput = stripAudioExtension(rawTitle ?: "")
+        val displayStem = stripAudioExtension(rawDisplayName ?: "")
+
+        if (!isUnknownArtistValue(rawArtist)) {
+            val resolvedTitle = when {
+                cleanTitleInput.isNotEmpty() -> cleanTitleInput
+                displayStem.isNotEmpty() -> displayStem
+                else -> "Unknown Track"
+            }
+            return resolvedTitle to rawArtist!!.trim()
+        }
+
+        fun splitTitleArtist(candidate: String): Pair<String, String>? {
+            val sep = candidate.lastIndexOf(" - ")
+            if (sep <= 0) return null
+            val t = candidate.substring(0, sep).trim()
+            val a = candidate.substring(sep + 3).trim()
+            return if (t.isNotEmpty() && !isUnknownArtistValue(a)) t to a else null
+        }
+
+        if (displayStem.isNotEmpty()) {
+            val parsed = splitTitleArtist(displayStem)
+            if (parsed != null) {
+                val useParsedTitle = cleanTitleInput.isEmpty() ||
+                    cleanTitleInput.equals(displayStem, ignoreCase = true) ||
+                    cleanTitleInput.contains(" - ")
+                val resolvedTitle = if (useParsedTitle) parsed.first else cleanTitleInput
+                return resolvedTitle to parsed.second
+            }
+        }
+
+        if (cleanTitleInput.isNotEmpty()) {
+            val parsed = splitTitleArtist(cleanTitleInput)
+            if (parsed != null) return parsed
+            return cleanTitleInput to "Unknown Artist"
+        }
+
+        val fallbackTitle = if (displayStem.isNotEmpty()) displayStem else "Unknown Track"
+        return fallbackTitle to "Unknown Artist"
+    }
+
     private fun sanitizeFileComponent(raw: String, fallback: String): String {
         val cleaned = raw
             .replace(Regex("""[/\\:*?"<>|\u0000-\u001F]"""), " ")
@@ -273,10 +357,19 @@ object LocalAudioHandler {
                     }
                 } ?: throw IllegalStateException("Unable to open MediaStore output stream")
 
+                val resolvedTitle = title.trim().ifEmpty { cleanTitle }
+                val resolvedArtist = artist.trim().ifEmpty { cleanArtist }
                 val publishValues = ContentValues().apply {
                     put(MediaStore.Audio.Media.IS_PENDING, 0)
                 }
                 resolver.update(insertedUri, publishValues, null, null)
+                try {
+                    val metadataValues = ContentValues().apply {
+                        put(MediaStore.Audio.Media.TITLE, resolvedTitle)
+                        put(MediaStore.Audio.Media.ARTIST, resolvedArtist)
+                    }
+                    resolver.update(insertedUri, metadataValues, null, null)
+                } catch (_: Exception) {}
 
                 return mapOf(
                     "contentUri" to insertedUri.toString(),
@@ -324,6 +417,16 @@ object LocalAudioHandler {
                 latch.countDown()
             }
             latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+
+            resolvedUri?.let { mediaUri ->
+                try {
+                    val metadataValues = ContentValues().apply {
+                        put(MediaStore.Audio.Media.TITLE, title.trim().ifEmpty { cleanTitle })
+                        put(MediaStore.Audio.Media.ARTIST, artist.trim().ifEmpty { cleanArtist })
+                    }
+                    context.contentResolver.update(mediaUri, metadataValues, null, null)
+                } catch (_: Exception) {}
+            }
 
             val uriString = (resolvedUri ?: Uri.fromFile(targetFile)).toString()
             return mapOf(
@@ -424,16 +527,8 @@ object LocalAudioHandler {
 
                 val rawTitle = if (titleIdx >= 0) cursor.getString(titleIdx) else null
                 val rawDisplayName = if (displayNameIdx >= 0) cursor.getString(displayNameIdx) else null
-                val title = rawTitle?.trim().takeIf { !it.isNullOrEmpty() }
-                    ?: rawDisplayName?.substringBeforeLast('.')?.trim().takeIf { !it.isNullOrEmpty() }
-                    ?: "Unknown Track"
-
                 val rawArtist = if (artistIdx >= 0) cursor.getString(artistIdx) else null
-                val artist = if (rawArtist.isNullOrBlank() || rawArtist.equals("<unknown>", ignoreCase = true)) {
-                    "Unknown Artist"
-                } else {
-                    rawArtist.trim()
-                }
+                val (title, artist) = parseFallbackTitleArtist(rawTitle, rawArtist, rawDisplayName)
 
                 val rawAlbum = if (albumIdx >= 0) cursor.getString(albumIdx) else null
                 val album = if (rawAlbum.isNullOrBlank() || rawAlbum.equals("<unknown>", ignoreCase = true)) {

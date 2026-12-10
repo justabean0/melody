@@ -7,6 +7,7 @@ import 'package:sqflite/sqflite.dart';
 import '../models/browse_result.dart';
 import '../models/song.dart';
 import 'battery_service.dart';
+import 'local_audio_service.dart';
 
 class PlaybackSession {
   final Song song;
@@ -283,6 +284,7 @@ class DatabaseService {
 
     await _refreshPlayLogsCache();
     await _refreshTasteSignalsCache();
+    await repairBadMetadataHistory();
 
     try {
       final bgEnabled = await getBackgroundPlaybackEnabled();
@@ -1428,6 +1430,269 @@ class DatabaseService {
     return list;
   }
 
+  static ({
+    String songId,
+    String title,
+    String artist,
+    String thumbnailUrl,
+    String? localUri,
+    int duration,
+    bool changed,
+  }) _repairTrackMetadata({
+    required String songId,
+    required String title,
+    required String artist,
+    required String thumbnailUrl,
+    String? localUri,
+    int duration = 0,
+    required Map<String, MapEntry<String, Map<String, dynamic>>> byId,
+    required Map<String, MapEntry<String, Map<String, dynamic>>> byUri,
+    required Map<String, MapEntry<String, Map<String, dynamic>>> byStem,
+  }) {
+    final stem = LocalAudioService.stripAudioExtension(title).toLowerCase();
+    final matched = byId[songId] ??
+        (localUri != null && localUri.isNotEmpty ? byUri[localUri] : null) ??
+        (stem.isNotEmpty ? byStem[stem] : null);
+
+    if (matched != null) {
+      final rec = matched.value;
+      final recId = matched.key;
+      final recTitle = rec['title']?.toString().trim() ?? '';
+      final recArtist = rec['artist']?.toString().trim() ?? '';
+      final recThumb = rec['thumbnailUrl']?.toString().trim() ?? '';
+      final recUri = rec['contentUri']?.toString().trim() ?? '';
+      final recDur = (rec['duration'] as num?)?.toInt() ?? 0;
+
+      final nextId =
+          (songId.isEmpty || songId.startsWith('local_')) ? recId : songId;
+      final nextTitle = recTitle.isNotEmpty ? recTitle : title;
+      final nextArtist =
+          !LocalAudioService.isUnknownArtist(recArtist) ? recArtist : artist;
+      final nextThumb = recThumb.isNotEmpty ? recThumb : thumbnailUrl;
+      final nextUri = (localUri == null || localUri.isEmpty) && recUri.isNotEmpty
+          ? recUri
+          : localUri;
+      final nextDur = duration > 0 ? duration : recDur;
+
+      final changed = nextId != songId ||
+          nextTitle != title ||
+          nextArtist != artist ||
+          nextThumb != thumbnailUrl ||
+          nextUri != localUri ||
+          nextDur != duration;
+      return (
+        songId: nextId,
+        title: nextTitle,
+        artist: nextArtist,
+        thumbnailUrl: nextThumb,
+        localUri: nextUri,
+        duration: nextDur,
+        changed: changed,
+      );
+    }
+
+    if (LocalAudioService.isUnknownArtist(artist)) {
+      final parsed = LocalAudioService.parseTitleArtist(title);
+      if (!LocalAudioService.isUnknownArtist(parsed.artist)) {
+        return (
+          songId: songId,
+          title: parsed.title,
+          artist: parsed.artist,
+          thumbnailUrl: thumbnailUrl,
+          localUri: localUri,
+          duration: duration,
+          changed: parsed.title != title || parsed.artist != artist,
+        );
+      }
+    }
+
+    return (
+      songId: songId,
+      title: title,
+      artist: artist,
+      thumbnailUrl: thumbnailUrl,
+      localUri: localUri,
+      duration: duration,
+      changed: false,
+    );
+  }
+
+  /// Repairs existing History, listening_logs, taste_signals, and playback session rows
+  /// that have `Unknown Artist` / `<unknown>` or stale `local_` IDs when a download record
+  /// or `"Title - Artist"` filename pattern is available.
+  static Future<int> repairBadMetadataHistory() async {
+    final downloads = getDownloadedTracks();
+    final byId = <String, MapEntry<String, Map<String, dynamic>>>{};
+    final byUri = <String, MapEntry<String, Map<String, dynamic>>>{};
+    final byStem = <String, MapEntry<String, Map<String, dynamic>>>{};
+
+    for (final entry in downloads.entries) {
+      byId[entry.key] = entry;
+      final rec = entry.value;
+      final uri = rec['contentUri']?.toString().trim() ?? '';
+      if (uri.isNotEmpty) byUri[uri] = entry;
+      final dispStem = LocalAudioService.stripAudioExtension(
+        rec['displayName']?.toString() ?? '',
+      ).toLowerCase();
+      if (dispStem.isNotEmpty) byStem[dispStem] = entry;
+      final recTitle = rec['title']?.toString().trim() ?? '';
+      final recArtist = rec['artist']?.toString().trim() ?? '';
+      if (recTitle.isNotEmpty && !LocalAudioService.isUnknownArtist(recArtist)) {
+        byStem['$recTitle - $recArtist'.toLowerCase()] = entry;
+      }
+    }
+
+    int repairedCount = 0;
+
+    // 1. Repair SharedPreferences melody_history
+    final historyList = getHistory();
+    if (historyList.isNotEmpty) {
+      bool historyChanged = false;
+      final repairedHistory = <Song>[];
+      final seenIds = <String>{};
+      for (final song in historyList) {
+        final needsCheck = LocalAudioService.isUnknownArtist(song.artist) ||
+            song.thumbnailUrl.trim().isEmpty ||
+            song.id.startsWith('local_');
+        if (!needsCheck) {
+          if (seenIds.add(song.id)) {
+            repairedHistory.add(song);
+          }
+          continue;
+        }
+        final fixed = _repairTrackMetadata(
+          songId: song.id,
+          title: song.title,
+          artist: song.artist,
+          thumbnailUrl: song.thumbnailUrl,
+          localUri: song.localUri,
+          duration: song.duration,
+          byId: byId,
+          byUri: byUri,
+          byStem: byStem,
+        );
+        if (fixed.changed) {
+          historyChanged = true;
+          repairedCount++;
+        }
+        final updated = song.copyWith(
+          id: fixed.songId,
+          title: fixed.title,
+          artist: fixed.artist,
+          thumbnailUrl: fixed.thumbnailUrl,
+          localUri: fixed.localUri,
+          duration: fixed.duration,
+        );
+        if (seenIds.add(updated.id)) {
+          repairedHistory.add(updated);
+        } else {
+          historyChanged = true;
+        }
+      }
+      if (historyChanged) {
+        await _prefs?.setStringList(
+          _historyKey,
+          repairedHistory.map((s) => jsonEncode(s.toJson())).toList(),
+        );
+        _historyChangedController.add(null);
+      }
+    }
+
+    // 2. Repair SQLite listening_logs, taste_signals, and last_playback_session
+    if (_db != null) {
+      Future<bool> repairTableRows(String table) async {
+        bool tableChanged = false;
+        try {
+          final rows = await _db!.query(
+            table,
+            where:
+                "artist IS NULL OR TRIM(artist) = '' OR LOWER(TRIM(artist)) IN ('<unknown>', 'unknown', 'unknown artist') OR thumbnail_url IS NULL OR TRIM(thumbnail_url) = '' OR song_id LIKE 'local_%'",
+          );
+          for (final row in rows) {
+            final id = row['id'];
+            final fixed = _repairTrackMetadata(
+              songId: (row['song_id'] ?? '').toString(),
+              title: (row['title'] ?? '').toString(),
+              artist: (row['artist'] ?? '').toString(),
+              thumbnailUrl: (row['thumbnail_url'] ?? '').toString(),
+              byId: byId,
+              byUri: byUri,
+              byStem: byStem,
+            );
+            if (fixed.changed && id != null) {
+              await _db!.update(
+                table,
+                {
+                  'song_id': fixed.songId,
+                  'title': fixed.title,
+                  'artist': fixed.artist,
+                  'thumbnail_url': fixed.thumbnailUrl,
+                },
+                where: 'id = ?',
+                whereArgs: [id],
+              );
+              tableChanged = true;
+              repairedCount++;
+            }
+          }
+        } catch (e) {
+          debugPrint('DatabaseService: Error repairing $table: $e');
+        }
+        return tableChanged;
+      }
+
+      final logsChanged = await repairTableRows('listening_logs');
+      final signalsChanged = await repairTableRows('taste_signals');
+
+      try {
+        final sessRows = await _db!.query(
+          'last_playback_session',
+          where: 'id = ?',
+          whereArgs: [1],
+          limit: 1,
+        );
+        if (sessRows.isNotEmpty) {
+          final row = sessRows.first;
+          final fixed = _repairTrackMetadata(
+            songId: (row['song_id'] ?? '').toString(),
+            title: (row['title'] ?? '').toString(),
+            artist: (row['artist'] ?? '').toString(),
+            thumbnailUrl: (row['thumbnail_url'] ?? '').toString(),
+            byId: byId,
+            byUri: byUri,
+            byStem: byStem,
+          );
+          if (fixed.changed) {
+            await _db!.update(
+              'last_playback_session',
+              {
+                'song_id': fixed.songId,
+                'title': fixed.title,
+                'artist': fixed.artist,
+                'thumbnail_url': fixed.thumbnailUrl,
+              },
+              where: 'id = ?',
+              whereArgs: [1],
+            );
+            repairedCount++;
+          }
+        }
+      } catch (e) {
+        debugPrint('DatabaseService: Error repairing last_playback_session: $e');
+      }
+
+      if (logsChanged) {
+        await _refreshPlayLogsCache();
+        _listeningStatsChangedController.add(null);
+      }
+      if (signalsChanged) {
+        await _refreshTasteSignalsCache();
+      }
+    }
+
+    return repairedCount;
+  }
+
   static Future<void> addToHistory(Song song) async {
     final list = getHistory();
     list.removeWhere((s) => s.id == song.id);
@@ -1845,6 +2110,11 @@ class DatabaseService {
     required String displayName,
     required String title,
     required String artist,
+    String? thumbnailUrl,
+    int? durationSeconds,
+    String? album,
+    String? artistId,
+    String? filePath,
   }) async {
     final map = getDownloadedTracks();
     map[songId] = {
@@ -1852,6 +2122,13 @@ class DatabaseService {
       'displayName': displayName,
       'title': title,
       'artist': artist,
+      if (thumbnailUrl != null && thumbnailUrl.isNotEmpty)
+        'thumbnailUrl': thumbnailUrl,
+      if (durationSeconds != null && durationSeconds > 0)
+        'duration': durationSeconds,
+      if (album != null && album.isNotEmpty) 'album': album,
+      if (artistId != null && artistId.isNotEmpty) 'artistId': artistId,
+      if (filePath != null && filePath.isNotEmpty) 'filePath': filePath,
       'savedAtMs': DateTime.now().millisecondsSinceEpoch,
     };
     await _prefs?.setString(_downloadedTracksKey, jsonEncode(map));
