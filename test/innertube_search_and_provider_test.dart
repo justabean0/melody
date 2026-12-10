@@ -643,6 +643,7 @@ void main() {
 
     test('onQueryChanged drops late suggestions when query changes rapidly', () async {
       final provider = SearchProvider();
+      addTearDown(provider.dispose);
 
       // Query 1 starts, but before it resolves Query 2 is typed
       provider.onQueryChanged('first');

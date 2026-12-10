@@ -11,9 +11,11 @@ import '../../services/database_service.dart';
 import '../../services/download_service.dart';
 import '../../services/local_audio_service.dart';
 import '../../utils/thumbnail_utils.dart';
+import '../components/playlist_download_banner.dart';
 import '../components/playlist_transfer_dialogs.dart';
 import '../components/song_tile.dart';
 import 'liked_songs_screen.dart';
+import 'playlist_detail_screen.dart';
 
 class LibraryScreen extends StatefulWidget {
   final LocalAudioService? localAudioService;
@@ -264,11 +266,23 @@ class _LibraryScreenState extends State<LibraryScreen>
             0.42,
           )!
         : colorScheme.primaryContainer.withValues(alpha: 0.55);
+    final downloadService = widget.downloadService ?? DownloadService();
 
-    return ListView(
-      padding: EdgeInsets.fromLTRB(16, 14, 16, bottomPadding),
-      children: [
-        // Balanced action row directly under tab bar
+    return ListenableBuilder(
+      listenable: downloadService,
+      builder: (context, _) => ListView(
+        padding: EdgeInsets.fromLTRB(16, 14, 16, bottomPadding),
+        children: [
+          if (downloadService.isBulkDownloading &&
+              downloadService.bulkLabel != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: PlaylistDownloadBanner(
+                downloadService: downloadService,
+                label: downloadService.bulkLabel!,
+              ),
+            ),
+          // Balanced action row directly under tab bar
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
@@ -350,7 +364,9 @@ class _LibraryScreenState extends State<LibraryScreen>
             onTap: () {
               Navigator.of(context).push(
                 MaterialPageRoute(
-                  builder: (_) => const LikedSongsScreen(),
+                  builder: (_) => LikedSongsScreen(
+                    downloadService: widget.downloadService,
+                  ),
                 ),
               );
             },
@@ -523,8 +539,7 @@ class _LibraryScreenState extends State<LibraryScreen>
                 borderRadius: BorderRadius.circular(16),
                 child: InkWell(
                   borderRadius: BorderRadius.circular(16),
-                  onTap: () =>
-                      _showPlaylistDetails(context, p, playback, library),
+                  onTap: () => _openPlaylistDetail(context, p),
                   child: Padding(
                     padding: const EdgeInsets.fromLTRB(12, 12, 6, 12),
                     child: Row(
@@ -595,8 +610,17 @@ class _LibraryScreenState extends State<LibraryScreen>
                               const BoxConstraints(minWidth: 48, minHeight: 48),
                           onSelected: (val) {
                             if (val == 'open') {
-                              _showPlaylistDetails(
-                                  context, p, playback, library);
+                              _openPlaylistDetail(context, p);
+                            } else if (val == 'download_all') {
+                              triggerBulkPlaylistDownload(
+                                context,
+                                downloadService: downloadService,
+                                songs: p.songs,
+                                label: 'playlist:${p.id}',
+                                displayName: p.title,
+                              );
+                            } else if (val == 'cancel_download') {
+                              downloadService.cancelBulkDownload();
                             } else if (val == 'export') {
                               PlaylistTransferUi.showExportPlaylistSheet(
                                 context,
@@ -607,38 +631,114 @@ class _LibraryScreenState extends State<LibraryScreen>
                               _confirmDeletePlaylist(context, library, p);
                             }
                           },
-                          itemBuilder: (_) => const [
-                            PopupMenuItem(
-                              value: 'open',
-                              child: Row(
-                                children: [
-                                  Icon(Icons.playlist_play_rounded, size: 20),
-                                  SizedBox(width: 12),
-                                  Text('Open Playlist'),
-                                ],
+                          itemBuilder: (_) {
+                            final isThisBulk = downloadService.isBulkDownloading &&
+                                downloadService.bulkLabel == 'playlist:${p.id}';
+                            final allDownloaded = p.songs.isNotEmpty &&
+                                p.songs.every(downloadService.isSongDownloaded);
+                            return [
+                              const PopupMenuItem(
+                                value: 'open',
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.playlist_play_rounded, size: 20),
+                                    SizedBox(width: 12),
+                                    Flexible(
+                                      child: Text(
+                                        'Open Playlist',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
-                            ),
-                            PopupMenuItem(
-                              value: 'export',
-                              child: Row(
-                                children: [
-                                  Icon(Icons.file_upload_outlined, size: 20),
-                                  SizedBox(width: 12),
-                                  Text('Export Playlist'),
-                                ],
+                              if (p.songs.isNotEmpty)
+                                if (isThisBulk)
+                                  const PopupMenuItem(
+                                    value: 'cancel_download',
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(Icons.cancel_outlined, size: 20),
+                                        SizedBox(width: 12),
+                                        Flexible(
+                                          child: Text(
+                                            'Cancel Download',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  )
+                                else
+                                  PopupMenuItem(
+                                    value: 'download_all',
+                                    enabled: !allDownloaded &&
+                                        !downloadService.isBulkDownloading,
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          allDownloaded
+                                              ? Icons.download_done_rounded
+                                              : Icons.download_rounded,
+                                          color: allDownloaded
+                                              ? colorScheme.primary
+                                              : null,
+                                          size: 20,
+                                        ),
+                                        const SizedBox(width: 12),
+                                        Flexible(
+                                          child: Text(
+                                            allDownloaded
+                                                ? 'All Downloaded'
+                                                : 'Download All',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                              const PopupMenuItem(
+                                value: 'export',
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.file_upload_outlined, size: 20),
+                                    SizedBox(width: 12),
+                                    Flexible(
+                                      child: Text(
+                                        'Export Playlist',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
-                            ),
-                            PopupMenuItem(
-                              value: 'delete',
-                              child: Row(
-                                children: [
-                                  Icon(Icons.delete_outline_rounded, size: 20),
-                                  SizedBox(width: 12),
-                                  Text('Delete Playlist'),
-                                ],
+                              const PopupMenuItem(
+                                value: 'delete',
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.delete_outline_rounded, size: 20),
+                                    SizedBox(width: 12),
+                                    Flexible(
+                                      child: Text(
+                                        'Delete Playlist',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
-                            ),
-                          ],
+                            ];
+                          },
                         ),
                       ],
                     ),
@@ -647,7 +747,8 @@ class _LibraryScreenState extends State<LibraryScreen>
               ),
             );
           }),
-      ],
+        ],
+      ),
     );
   }
 
@@ -738,6 +839,11 @@ class _LibraryScreenState extends State<LibraryScreen>
   ) async {
     final colorScheme = Theme.of(context).colorScheme;
     final parentContext = context;
+    final downloadService = widget.downloadService ?? DownloadService();
+    final isThisBulk = downloadService.isBulkDownloading &&
+        downloadService.bulkLabel == 'Favourite Songs';
+    final allDownloaded =
+        liked.isNotEmpty && liked.every(downloadService.isSongDownloaded);
     await showModalBottomSheet<void>(
       context: context,
       useSafeArea: true,
@@ -759,11 +865,54 @@ class _LibraryScreenState extends State<LibraryScreen>
                 Navigator.pop(sheetCtx);
                 Navigator.of(parentContext).push(
                   MaterialPageRoute(
-                    builder: (_) => const LikedSongsScreen(),
+                    builder: (_) => LikedSongsScreen(
+                      downloadService: widget.downloadService,
+                    ),
                   ),
                 );
               },
             ),
+            if (liked.isNotEmpty)
+              if (isThisBulk)
+                ListTile(
+                  key: const Key('favourite_songs_cancel_download_menu_item'),
+                  minTileHeight: 56,
+                  leading: const Icon(Icons.cancel_outlined),
+                  title: const Text('Cancel Download'),
+                  subtitle: const Text('Stop active Favourite Songs download'),
+                  onTap: () {
+                    Navigator.pop(sheetCtx);
+                    downloadService.cancelBulkDownload();
+                  },
+                )
+              else
+                ListTile(
+                  key: const Key('favourite_songs_download_all_menu_item'),
+                  enabled: !allDownloaded && !downloadService.isBulkDownloading,
+                  minTileHeight: 56,
+                  leading: Icon(
+                    allDownloaded
+                        ? Icons.download_done_rounded
+                        : Icons.download_rounded,
+                    color: allDownloaded ? colorScheme.primary : null,
+                  ),
+                  title: Text(allDownloaded ? 'All Downloaded' : 'Download All'),
+                  subtitle: Text(
+                    allDownloaded
+                        ? 'All favourite tracks are available offline'
+                        : 'Save all favourite tracks for offline playback',
+                  ),
+                  onTap: () {
+                    Navigator.pop(sheetCtx);
+                    triggerBulkPlaylistDownload(
+                      parentContext,
+                      downloadService: downloadService,
+                      songs: liked,
+                      label: 'Favourite Songs',
+                      displayName: 'Favourite Songs',
+                    );
+                  },
+                ),
             ListTile(
               key: const Key('favourite_songs_export_menu_item'),
               minTileHeight: 56,
@@ -791,215 +940,17 @@ class _LibraryScreenState extends State<LibraryScreen>
     showCreatePlaylistDialog(context, title: 'New Playlist');
   }
 
-  void _showPlaylistDetails(
+  void _openPlaylistDetail(
     BuildContext context,
     Playlist playlist,
-    PlaybackProvider playback,
-    LibraryProvider library,
   ) {
-    final sheetColor = Theme.of(context).colorScheme.surfaceContainerLow;
-    showModalBottomSheet(
-      context: context,
-      useSafeArea: true,
-      isScrollControlled: true,
-      backgroundColor: sheetColor,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      builder: (_) => _PlaylistDetailsSheet(
-        playlistId: playlist.id,
-        initialPlaylist: playlist,
-      ),
-    );
-  }
-}
-
-class _PlaylistDetailsSheet extends StatefulWidget {
-  final String playlistId;
-  final Playlist initialPlaylist;
-
-  const _PlaylistDetailsSheet({
-    required this.playlistId,
-    required this.initialPlaylist,
-  });
-
-  @override
-  State<_PlaylistDetailsSheet> createState() => _PlaylistDetailsSheetState();
-}
-
-class _PlaylistDetailsSheetState extends State<_PlaylistDetailsSheet> {
-  final ValueNotifier<String?> _openSwipeRowId = ValueNotifier<String?>(null);
-
-  @override
-  void dispose() {
-    _openSwipeRowId.dispose();
-    super.dispose();
-  }
-
-  Future<void> _removeSong(Playlist playlist, Song song) async {
-    await context
-        .read<LibraryProvider>()
-        .removeSongFromPlaylist(playlist.id, song.id);
-    if (!mounted) return;
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    messenger?.hideCurrentSnackBar();
-    messenger?.showSnackBar(
-      SnackBar(
-        content: Text('Removed "${song.title}" from ${playlist.title}'),
-        duration: const Duration(seconds: 2),
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final library = context.watch<LibraryProvider>();
-    final playback = context.read<PlaybackProvider>();
-    final colorScheme = Theme.of(context).colorScheme;
-    final sheetColor = colorScheme.surfaceContainerLow;
-    final playlist = library.playlists
-            .where((p) => p.id == widget.playlistId)
-            .firstOrNull ??
-        widget.initialPlaylist;
-
-    return DraggableScrollableSheet(
-      initialChildSize: 0.7,
-      maxChildSize: 0.95,
-      minChildSize: 0.4,
-      expand: false,
-      builder: (_, scrollController) => Column(
-        children: [
-          const SizedBox(height: 12),
-          Container(
-            width: 40,
-            height: 4,
-            decoration: BoxDecoration(
-              color: colorScheme.onSurfaceVariant.withValues(alpha: 0.3),
-              borderRadius: BorderRadius.circular(2),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.all(16.0),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        playlist.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                      Text(
-                        '${playlist.songs.length} ${playlist.songs.length == 1 ? 'track' : 'tracks'}',
-                      ),
-                    ],
-                  ),
-                ),
-                IconButton(
-                  key: const Key('playlist_sheet_export_button'),
-                  tooltip: 'Export Playlist',
-                  constraints:
-                      const BoxConstraints(minWidth: 48, minHeight: 48),
-                  icon: Icon(
-                    Icons.file_upload_outlined,
-                    color: colorScheme.onSurfaceVariant,
-                  ),
-                  onPressed: () {
-                    PlaylistTransferUi.showExportPlaylistSheet(
-                      context,
-                      playlistTitle: playlist.title,
-                      songs: playlist.songs,
-                    );
-                  },
-                ),
-                if (playlist.songs.isNotEmpty)
-                  FilledButton.icon(
-                    icon: const Icon(Icons.play_arrow_rounded),
-                    label: const Text('Play All'),
-                    onPressed: () {
-                      playback.playSong(
-                        playlist.songs.first,
-                        contextQueue: playlist.songs,
-                        startIndex: 0,
-                      );
-                      Navigator.pop(context);
-                    },
-                  ),
-              ],
-            ),
-          ),
-          const Divider(),
-          Expanded(
-            child: playlist.songs.isEmpty
-                ? SingleChildScrollView(
-                    controller: scrollController,
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    padding: EdgeInsets.fromLTRB(
-                      24,
-                      48,
-                      24,
-                      24 + MediaQuery.paddingOf(context).bottom,
-                    ),
-                    child: Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.queue_music_rounded,
-                            size: 44,
-                            color: colorScheme.onSurfaceVariant
-                                .withValues(alpha: 0.45),
-                          ),
-                          const SizedBox(height: 12),
-                          Text(
-                            'Playlist is empty',
-                            style: Theme.of(context)
-                                .textTheme
-                                .titleMedium
-                                ?.copyWith(
-                                  color: colorScheme.onSurfaceVariant,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  )
-                : ListView.builder(
-                    controller: scrollController,
-                    padding: EdgeInsets.only(
-                      bottom: 16 + MediaQuery.paddingOf(context).bottom,
-                    ),
-                    itemCount: playlist.songs.length,
-                    itemBuilder: (_, i) {
-                      final song = playlist.songs[i];
-                      return SwipeToRevealDelete(
-                        key: ValueKey('playlist_swipe_${playlist.id}_${song.id}'),
-                        rowId: song.id,
-                        openRowId: _openSwipeRowId,
-                        backgroundColor: sheetColor,
-                        deleteTooltip: 'Remove from playlist',
-                        onDelete: () => _removeSong(playlist, song),
-                        child: SongTile(
-                          song: song,
-                          contextQueue: playlist.songs,
-                          index: i,
-                          removeFromPlaylistLabel: 'Remove from playlist',
-                          onRemoveFromPlaylist: () => _removeSong(playlist, song),
-                        ),
-                      );
-                    },
-                  ),
-          ),
-        ],
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => PlaylistDetailScreen(
+          playlistId: playlist.id,
+          initialPlaylist: playlist,
+          downloadService: widget.downloadService,
+        ),
       ),
     );
   }

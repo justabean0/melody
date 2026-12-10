@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 import '../models/browse_result.dart';
 import '../models/song.dart';
+import '../utils/artist_utils.dart';
 import 'battery_service.dart';
 import 'local_audio_service.dart';
 
@@ -285,6 +286,7 @@ class DatabaseService {
     await _refreshPlayLogsCache();
     await _refreshTasteSignalsCache();
     await repairBadMetadataHistory();
+    await _migrateArtistsAndCanonicalFavourites();
 
     try {
       final bgEnabled = await getBackgroundPlaybackEnabled();
@@ -411,6 +413,14 @@ class DatabaseService {
     await BatteryService.syncBackgroundPlayback(enabled);
   }
 
+  static Song _sanitizeSong(Song song) {
+    final cleanArtist = normalizeArtistString(
+      song.artist,
+      fallback: 'Unknown Artist',
+    );
+    return cleanArtist == song.artist ? song : song.copyWith(artist: cleanArtist);
+  }
+
   // --- Last Playback Session ---
   static Future<void> savePlaybackSession({
     required Song song,
@@ -421,18 +431,20 @@ class DatabaseService {
   }) async {
     if (_db == null) return;
     try {
-      final queueJson = jsonEncode(queue.take(100).map((s) => s.toJson()).toList());
+      final cleanSong = _sanitizeSong(song);
+      final cleanQueue = queue.take(100).map(_sanitizeSong).toList();
+      final queueJson = jsonEncode(cleanQueue.map((s) => s.toJson()).toList());
       final nowMs = DateTime.now().millisecondsSinceEpoch;
 
       await _db!.insert(
         'last_playback_session',
         {
           'id': 1,
-          'song_id': song.id,
-          'title': song.title,
-          'artist': song.artist,
-          'album': song.album,
-          'thumbnail_url': song.thumbnailUrl,
+          'song_id': cleanSong.id,
+          'title': cleanSong.title,
+          'artist': cleanSong.artist,
+          'album': cleanSong.album,
+          'thumbnail_url': cleanSong.thumbnailUrl,
           'duration_ms': duration.inMilliseconds,
           'position_ms': position.inMilliseconds,
           'queue_json': queueJson,
@@ -548,15 +560,17 @@ class DatabaseService {
   }
 
   static Future<void> toggleLike(Song song, {DateTime? timestamp}) async {
+    final cleanSong = _sanitizeSong(song);
     final list = getLikedSongs();
     final likedTs = _readLikedTimestampsMap();
-    final index = list.indexWhere((s) => s.id == song.id);
+    final index = list.indexWhere((s) => s.id == cleanSong.id);
     if (index >= 0) {
       list.removeAt(index);
-      likedTs.remove(song.id);
+      likedTs.remove(cleanSong.id);
     } else {
-      list.insert(0, song);
-      likedTs[song.id] = (timestamp ?? DateTime.now()).millisecondsSinceEpoch;
+      list.insert(0, cleanSong);
+      likedTs[cleanSong.id] =
+          (timestamp ?? DateTime.now()).millisecondsSinceEpoch;
     }
     final raw = list.map((s) => jsonEncode(s.toJson())).toList();
     await _prefs?.setStringList(_favoritesKey, raw);
@@ -565,8 +579,9 @@ class DatabaseService {
     _libraryDataChangedController.add(null);
   }
 
-  /// Safely merges [songs] into Favourite Songs, deduplicating by `song.id`
-  /// without removing or duplicating existing favourites.
+  /// Safely merges [songs] into Favourite Songs, deduplicating by both
+  /// `song.id` and normalized `title|artist` without removing or duplicating
+  /// existing favourites.
   static Future<({int added, int skippedDuplicates})> mergeLikedSongs(
     List<Song> songs, {
     Map<String, DateTime>? timestamps,
@@ -574,17 +589,26 @@ class DatabaseService {
     final list = getLikedSongs();
     final likedTs = _readLikedTimestampsMap();
     final seenIds = list.map((s) => s.id).toSet();
+    final seenIdentityKeys = <String>{};
+    for (final existing in list) {
+      final key = normalizeTrackIdentityKey(existing.title, existing.artist);
+      if (key != null) seenIdentityKeys.add(key);
+    }
     final nowMs = DateTime.now().millisecondsSinceEpoch;
 
     var added = 0;
     var skippedDuplicates = 0;
-    for (final song in songs) {
-      if (song.id.trim().isEmpty) continue;
-      if (seenIds.contains(song.id)) {
+    for (final rawSong in songs) {
+      if (rawSong.id.trim().isEmpty) continue;
+      final song = _sanitizeSong(rawSong);
+      final identityKey = normalizeTrackIdentityKey(song.title, song.artist);
+      if (seenIds.contains(song.id) ||
+          (identityKey != null && seenIdentityKeys.contains(identityKey))) {
         skippedDuplicates++;
         continue;
       }
       seenIds.add(song.id);
+      if (identityKey != null) seenIdentityKeys.add(identityKey);
       list.add(song);
       final tsMs = timestamps?[song.id]?.millisecondsSinceEpoch;
       likedTs[song.id] = (tsMs != null && tsMs > 0) ? tsMs : nowMs;
@@ -676,13 +700,20 @@ class DatabaseService {
     for (final incoming in importedPlaylists) {
       final cleanTitle =
           incoming.title.trim().isEmpty ? 'Imported Playlist' : incoming.title.trim();
+      if (isCanonicalFavouritePlaylistTitle(cleanTitle)) {
+        final favRes = await mergeLikedSongs(incoming.songs);
+        tracksAdded += favRes.added;
+        skippedDuplicates += favRes.skippedDuplicates;
+        continue;
+      }
       final normKey = cleanTitle.toLowerCase();
 
       // Deduplicate within the incoming playlist itself
       final dedupedIncoming = <Song>[];
       final incomingSeen = <String>{};
-      for (final song in incoming.songs) {
-        if (song.id.trim().isEmpty) continue;
+      for (final rawSong in incoming.songs) {
+        if (rawSong.id.trim().isEmpty) continue;
+        final song = _sanitizeSong(rawSong);
         if (!incomingSeen.add(song.id)) {
           skippedDuplicates++;
           continue;
@@ -769,12 +800,13 @@ class DatabaseService {
   }
 
   static Future<void> addSongToPlaylist(String playlistId, Song song) async {
+    final cleanSong = _sanitizeSong(song);
     final list = getPlaylists();
     final index = list.indexWhere((p) => p.id == playlistId);
     if (index >= 0) {
       final p = list[index];
-      if (!p.songs.any((s) => s.id == song.id)) {
-        final updatedSongs = List<Song>.from(p.songs)..add(song);
+      if (!p.songs.any((s) => s.id == cleanSong.id)) {
+        final updatedSongs = List<Song>.from(p.songs)..add(cleanSong);
         list[index] = Playlist(
           id: p.id,
           title: p.title,
@@ -940,9 +972,10 @@ class DatabaseService {
     required Song song,
     String? sessionKey,
   }) async {
+    final cleanSong = _sanitizeSong(song);
     final resolvedKey = (sessionKey != null && sessionKey.trim().isNotEmpty)
         ? sessionKey.trim()
-        : 'plog_${playedAt.microsecondsSinceEpoch}_${song.id}';
+        : 'plog_${playedAt.microsecondsSinceEpoch}_${cleanSong.id}';
     final playedAtMs = playedAt.millisecondsSinceEpoch;
 
     if (_db != null) {
@@ -960,9 +993,9 @@ class DatabaseService {
           await _db!.update(
             'listening_logs',
             {
-              'title': song.title,
-              'artist': song.artist,
-              'thumbnail_url': song.thumbnailUrl,
+              'title': cleanSong.title,
+              'artist': cleanSong.artist,
+              'thumbnail_url': cleanSong.thumbnailUrl,
               'duration_seconds': prevDuration + seconds,
               'played_at_ms': playedAtMs,
             },
@@ -974,10 +1007,10 @@ class DatabaseService {
             'listening_logs',
             {
               'session_key': resolvedKey,
-              'song_id': song.id,
-              'title': song.title,
-              'artist': song.artist,
-              'thumbnail_url': song.thumbnailUrl,
+              'song_id': cleanSong.id,
+              'title': cleanSong.title,
+              'artist': cleanSong.artist,
+              'thumbnail_url': cleanSong.thumbnailUrl,
               'duration_seconds': seconds,
               'played_at_ms': playedAtMs,
             },
@@ -1008,10 +1041,10 @@ class DatabaseService {
         0,
         PlayLogEntry(
           sessionKey: resolvedKey,
-          songId: song.id,
-          title: song.title,
-          artist: song.artist,
-          thumbnailUrl: song.thumbnailUrl,
+          songId: cleanSong.id,
+          title: cleanSong.title,
+          artist: cleanSong.artist,
+          thumbnailUrl: cleanSong.thumbnailUrl,
           durationSeconds: prev.durationSeconds + seconds,
           playedAt: playedAt,
         ),
@@ -1021,10 +1054,10 @@ class DatabaseService {
         0,
         PlayLogEntry(
           sessionKey: resolvedKey,
-          songId: song.id,
-          title: song.title,
-          artist: song.artist,
-          thumbnailUrl: song.thumbnailUrl,
+          songId: cleanSong.id,
+          title: cleanSong.title,
+          artist: cleanSong.artist,
+          thumbnailUrl: cleanSong.thumbnailUrl,
           durationSeconds: seconds,
           playedAt: playedAt,
         ),
@@ -1185,31 +1218,32 @@ class DatabaseService {
     bool bumpTasteVersion = true,
   }) async {
     if (song.id.isEmpty) return;
+    final cleanSong = _sanitizeSong(song);
     final now = timestamp ?? DateTime.now();
     final effectiveDuration = (trackDurationSeconds != null && trackDurationSeconds > 0)
         ? trackDurationSeconds
-        : song.duration;
+        : cleanSong.duration;
     final safeListened = listenedSeconds < 0 ? 0 : listenedSeconds;
     final String signalType = isManualSearchSelection
         ? 'search_select'
         : (isEarlySkip ? 'skip' : 'play');
     final resolvedKey = (sessionKey != null && sessionKey.trim().isNotEmpty)
         ? sessionKey.trim()
-        : '${signalType}_${now.microsecondsSinceEpoch}_${song.id}';
+        : '${signalType}_${now.microsecondsSinceEpoch}_${cleanSong.id}';
 
     final entry = TasteSignalEntry(
       sessionKey: resolvedKey,
-      songId: song.id,
-      title: song.title,
-      artist: song.artist,
-      artistId: song.artistId,
-      thumbnailUrl: song.thumbnailUrl,
+      songId: cleanSong.id,
+      title: cleanSong.title,
+      artist: cleanSong.artist,
+      artistId: cleanSong.artistId,
+      thumbnailUrl: cleanSong.thumbnailUrl,
       trackDurationSeconds: effectiveDuration,
       listenedSeconds: safeListened,
       signalType: signalType,
       completed: completed,
       isEarlySkip: isEarlySkip,
-      isPodcast: song.isPodcast,
+      isPodcast: cleanSong.isPodcast,
       timestamp: now,
     );
 
@@ -1693,10 +1727,356 @@ class DatabaseService {
     return repairedCount;
   }
 
+  /// Idempotently repairs semicolon-delimited artist strings across all persisted
+  /// stores and merges any legacy custom playlists matching canonical Liked/Favourite
+  /// names into `Favourite Songs` without duplicates.
+  static Future<void> _migrateArtistsAndCanonicalFavourites() async {
+    final liked = getLikedSongs();
+    final likedTs = _readLikedTimestampsMap();
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    var favoritesChanged = false;
+
+    final cleanedLiked = <Song>[];
+    final seenLikedIds = <String>{};
+    final seenLikedKeys = <String>{};
+
+    for (final rawSong in liked) {
+      if (rawSong.id.trim().isEmpty) {
+        favoritesChanged = true;
+        continue;
+      }
+      final song = _sanitizeSong(rawSong);
+      if (song.artist != rawSong.artist) {
+        favoritesChanged = true;
+      }
+      if (!seenLikedIds.add(song.id)) {
+        favoritesChanged = true;
+        continue;
+      }
+      final identityKey = normalizeTrackIdentityKey(song.title, song.artist);
+      if (identityKey != null) seenLikedKeys.add(identityKey);
+      cleanedLiked.add(song);
+    }
+
+    final validLikedIds = seenLikedIds;
+    final staleTsKeys =
+        likedTs.keys.where((id) => !validLikedIds.contains(id)).toList();
+    if (staleTsKeys.isNotEmpty) {
+      for (final staleId in staleTsKeys) {
+        likedTs.remove(staleId);
+      }
+      favoritesChanged = true;
+    }
+
+    final playlists = getPlaylists();
+    final remainingPlaylists = <Playlist>[];
+    var playlistsChanged = false;
+
+    for (final pl in playlists) {
+      if (isCanonicalFavouritePlaylistTitle(pl.title)) {
+        playlistsChanged = true;
+        for (final rawSong in pl.songs) {
+          if (rawSong.id.trim().isEmpty) continue;
+          final song = _sanitizeSong(rawSong);
+          final identityKey = normalizeTrackIdentityKey(song.title, song.artist);
+          if (seenLikedIds.contains(song.id) ||
+              (identityKey != null && seenLikedKeys.contains(identityKey))) {
+            continue;
+          }
+          seenLikedIds.add(song.id);
+          if (identityKey != null) seenLikedKeys.add(identityKey);
+          cleanedLiked.add(song);
+          likedTs.putIfAbsent(song.id, () => nowMs);
+          favoritesChanged = true;
+        }
+        continue;
+      }
+
+      var plSongsChanged = false;
+      final cleanedSongs = <Song>[];
+      for (final rawSong in pl.songs) {
+        final song = _sanitizeSong(rawSong);
+        if (song.artist != rawSong.artist) {
+          plSongsChanged = true;
+        }
+        cleanedSongs.add(song);
+      }
+      if (plSongsChanged) {
+        playlistsChanged = true;
+        remainingPlaylists.add(
+          Playlist(
+            id: pl.id,
+            playlistId: pl.playlistId,
+            title: pl.title,
+            author: pl.author,
+            description: pl.description,
+            thumbnailUrl: pl.thumbnailUrl,
+            songCount: cleanedSongs.length,
+            songs: cleanedSongs,
+          ),
+        );
+      } else {
+        remainingPlaylists.add(pl);
+      }
+    }
+
+    if (favoritesChanged) {
+      await _prefs?.setStringList(
+        _favoritesKey,
+        cleanedLiked.map((s) => jsonEncode(s.toJson())).toList(),
+      );
+      await _prefs?.setString(_likedTimestampsKey, jsonEncode(likedTs));
+      _tasteVersion++;
+    }
+    if (playlistsChanged) {
+      await _prefs?.setStringList(
+        _playlistsKey,
+        remainingPlaylists.map((p) => jsonEncode(p.toJson())).toList(),
+      );
+    }
+    if (favoritesChanged || playlistsChanged) {
+      _libraryDataChangedController.add(null);
+    }
+
+    // Repair melody_history
+    final rawHistory = _prefs?.getStringList(_historyKey);
+    if (rawHistory != null && rawHistory.isNotEmpty) {
+      var historyChanged = false;
+      final cleanedHistory = <String>[];
+      for (final item in rawHistory) {
+        try {
+          final decoded = jsonDecode(item);
+          if (decoded is Map<String, dynamic>) {
+            final rawArtist = (decoded['artist'] ?? '').toString();
+            final fixedArtist = normalizeArtistString(
+              rawArtist,
+              fallback: 'Unknown Artist',
+            );
+            if (fixedArtist != rawArtist) {
+              decoded['artist'] = fixedArtist;
+              historyChanged = true;
+            }
+            cleanedHistory.add(jsonEncode(decoded));
+            continue;
+          }
+        } catch (_) {}
+        cleanedHistory.add(item);
+      }
+      if (historyChanged) {
+        await _prefs?.setStringList(_historyKey, cleanedHistory);
+        _historyChangedController.add(null);
+      }
+    }
+
+    // Repair melody_downloaded_tracks_v1
+    final downloads = getDownloadedTracks();
+    if (downloads.isNotEmpty) {
+      var downloadsChanged = false;
+      final updatedDownloads = <String, Map<String, dynamic>>{};
+      for (final entry in downloads.entries) {
+        final rec = Map<String, dynamic>.from(entry.value);
+        final rawArtist = (rec['artist'] ?? '').toString();
+        final fixedArtist = normalizeArtistString(
+          rawArtist,
+          fallback: 'Unknown Artist',
+        );
+        if (fixedArtist != rawArtist) {
+          rec['artist'] = fixedArtist;
+          downloadsChanged = true;
+        }
+        updatedDownloads[entry.key] = rec;
+      }
+      if (downloadsChanged) {
+        await replaceDownloadedTrackRecords(updatedDownloads);
+      }
+    }
+
+    // Repair fallback prefs play logs & taste signals
+    final fallbackLogs = _readFallbackPlayLogs();
+    if (fallbackLogs.isNotEmpty) {
+      var logsFallbackChanged = false;
+      final cleaned = fallbackLogs.map((entry) {
+        final fixed = normalizeArtistString(
+          entry.artist,
+          fallback: 'Unknown Artist',
+        );
+        if (fixed != entry.artist) {
+          logsFallbackChanged = true;
+          return PlayLogEntry(
+            sessionKey: entry.sessionKey,
+            songId: entry.songId,
+            title: entry.title,
+            artist: fixed,
+            thumbnailUrl: entry.thumbnailUrl,
+            durationSeconds: entry.durationSeconds,
+            playedAt: entry.playedAt,
+          );
+        }
+        return entry;
+      }).toList();
+      if (logsFallbackChanged) {
+        await _prefs?.setString(
+          _playLogsFallbackKey,
+          jsonEncode(cleaned.map((e) => e.toJson()).toList()),
+        );
+        if (_db == null) {
+          _recentPlayLogsCache = List.unmodifiable(cleaned);
+          _listeningStatsChangedController.add(null);
+        }
+      }
+    }
+
+    final fallbackSignals = _readFallbackTasteSignals();
+    if (fallbackSignals.isNotEmpty) {
+      var sigFallbackChanged = false;
+      final cleaned = fallbackSignals.map((entry) {
+        final fixed = normalizeArtistString(
+          entry.artist,
+          fallback: 'Unknown Artist',
+        );
+        if (fixed != entry.artist) {
+          sigFallbackChanged = true;
+          return TasteSignalEntry(
+            sessionKey: entry.sessionKey,
+            songId: entry.songId,
+            title: entry.title,
+            artist: fixed,
+            artistId: entry.artistId,
+            thumbnailUrl: entry.thumbnailUrl,
+            trackDurationSeconds: entry.trackDurationSeconds,
+            listenedSeconds: entry.listenedSeconds,
+            signalType: entry.signalType,
+            completed: entry.completed,
+            isEarlySkip: entry.isEarlySkip,
+            isPodcast: entry.isPodcast,
+            timestamp: entry.timestamp,
+          );
+        }
+        return entry;
+      }).toList();
+      if (sigFallbackChanged) {
+        await _prefs?.setString(
+          _tasteSignalsFallbackKey,
+          jsonEncode(cleaned.map((e) => e.toJson()).toList()),
+        );
+        if (_db == null) {
+          _tasteSignalsCache = List.unmodifiable(cleaned);
+        }
+      }
+    }
+
+    // Repair SQLite tables
+    if (_db != null) {
+      Future<bool> normalizeTableArtists(String table) async {
+        var changed = false;
+        try {
+          final rows = await _db!.query(
+            table,
+            columns: ['id', 'artist'],
+            where:
+                "artist LIKE '%;%' OR artist LIKE '%,%' OR artist LIKE '%  %' OR TRIM(artist) != artist",
+          );
+          for (final row in rows) {
+            final id = row['id'];
+            final rawArtist = (row['artist'] ?? '').toString();
+            final fixed = normalizeArtistString(
+              rawArtist,
+              fallback: 'Unknown Artist',
+            );
+            if (id != null && fixed != rawArtist) {
+              await _db!.update(
+                table,
+                {'artist': fixed},
+                where: 'id = ?',
+                whereArgs: [id],
+              );
+              changed = true;
+            }
+          }
+        } catch (e) {
+          debugPrint('DatabaseService: Error normalizing $table artists: $e');
+        }
+        return changed;
+      }
+
+      final logsUpdated = await normalizeTableArtists('listening_logs');
+      final signalsUpdated = await normalizeTableArtists('taste_signals');
+
+      try {
+        final sessRows = await _db!.query(
+          'last_playback_session',
+          columns: ['artist', 'queue_json'],
+          where: 'id = ?',
+          whereArgs: [1],
+          limit: 1,
+        );
+        if (sessRows.isNotEmpty) {
+          final row = sessRows.first;
+          final rawArtist = (row['artist'] ?? '').toString();
+          final fixedArtist = normalizeArtistString(
+            rawArtist,
+            fallback: 'Unknown Artist',
+          );
+          var updates = <String, Object?>{};
+          if (fixedArtist != rawArtist) {
+            updates['artist'] = fixedArtist;
+          }
+          final queueJson = (row['queue_json'] ?? '').toString();
+          if (queueJson.contains(';') || queueJson.contains(',')) {
+            try {
+              final decoded = jsonDecode(queueJson);
+              if (decoded is List) {
+                var queueChanged = false;
+                final updatedQueue = decoded.map((item) {
+                  if (item is Map) {
+                    final m = Map<String, dynamic>.from(item);
+                    final a = (m['artist'] ?? '').toString();
+                    final fixed = normalizeArtistString(
+                      a,
+                      fallback: 'Unknown Artist',
+                    );
+                    if (fixed != a) {
+                      m['artist'] = fixed;
+                      queueChanged = true;
+                    }
+                    return m;
+                  }
+                  return item;
+                }).toList();
+                if (queueChanged) {
+                  updates['queue_json'] = jsonEncode(updatedQueue);
+                }
+              }
+            } catch (_) {}
+          }
+          if (updates.isNotEmpty) {
+            await _db!.update(
+              'last_playback_session',
+              updates,
+              where: 'id = ?',
+              whereArgs: [1],
+            );
+          }
+        }
+      } catch (e) {
+        debugPrint('DatabaseService: Error normalizing last_playback_session: $e');
+      }
+
+      if (logsUpdated) {
+        await _refreshPlayLogsCache();
+        _listeningStatsChangedController.add(null);
+      }
+      if (signalsUpdated) {
+        await _refreshTasteSignalsCache();
+      }
+    }
+  }
+
   static Future<void> addToHistory(Song song) async {
+    final cleanSong = _sanitizeSong(song);
     final list = getHistory();
-    list.removeWhere((s) => s.id == song.id);
-    list.insert(0, song);
+    list.removeWhere((s) => s.id == cleanSong.id);
+    list.insert(0, cleanSong);
     if (list.length > 50) list.removeLast();
     final raw = list.map((s) => jsonEncode(s.toJson())).toList();
     await _prefs?.setStringList(_historyKey, raw);
@@ -2117,11 +2497,15 @@ class DatabaseService {
     String? filePath,
   }) async {
     final map = getDownloadedTracks();
+    final cleanArtist = normalizeArtistString(
+      artist,
+      fallback: 'Unknown Artist',
+    );
     map[songId] = {
       'contentUri': contentUri,
       'displayName': displayName,
       'title': title,
-      'artist': artist,
+      'artist': cleanArtist,
       if (thumbnailUrl != null && thumbnailUrl.isNotEmpty)
         'thumbnailUrl': thumbnailUrl,
       if (durationSeconds != null && durationSeconds > 0)

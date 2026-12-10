@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import '../models/song.dart';
+import '../utils/artist_utils.dart';
 import 'database_service.dart';
 import 'log_service.dart';
 
@@ -219,10 +220,14 @@ class PlaylistTransferService {
     Song song, {
     required String createdAtIso,
   }) {
+    final cleanArtist = normalizeArtistString(
+      song.artist,
+      fallback: 'Unknown Artist',
+    );
     return {
       'videoId': song.id,
       'title': song.title,
-      'artist': song.artist,
+      'artist': cleanArtist,
       'duration': song.duration,
       'thumbnailUrl': song.thumbnailUrl,
       'createdAt': createdAtIso,
@@ -265,7 +270,7 @@ class PlaylistTransferService {
     }
     for (final song in songs) {
       final duration = song.duration < 0 ? 0 : song.duration;
-      final artist = _stripLineBreaks(song.artist).trim();
+      final artist = normalizeArtistString(_stripLineBreaks(song.artist));
       final title = _stripLineBreaks(song.title).trim();
       final displayArtist = artist.isEmpty ? 'Unknown Artist' : artist;
       final displayTitle = title.isEmpty ? 'Unknown Track' : title;
@@ -290,11 +295,15 @@ class PlaylistTransferService {
         playlistTitle.trim().isEmpty ? 'Melody Playlist' : playlistTitle.trim();
 
     for (final song in songs) {
+      final cleanArtist = normalizeArtistString(
+        song.artist,
+        fallback: 'Unknown Artist',
+      );
       final row = [
         _escapeCsvField(cleanPlaylistName),
         _escapeCsvField(song.id),
         _escapeCsvField(song.title),
-        _escapeCsvField(song.artist),
+        _escapeCsvField(cleanArtist),
         _escapeCsvField((song.duration < 0 ? 0 : song.duration).toString()),
         _escapeCsvField(song.thumbnailUrl),
       ].join(',');

@@ -1,3 +1,5 @@
+import '../utils/artist_utils.dart';
+
 class Song {
   final String id;
   final String title;
@@ -60,7 +62,10 @@ class Song {
     return Song(
       id: json['id'] as String,
       title: json['title'] as String,
-      artist: json['artist'] as String? ?? 'Unknown Artist',
+      artist: normalizeArtistString(
+        json['artist'] as String? ?? '',
+        fallback: 'Unknown Artist',
+      ),
       artistId: json['artistId'] as String?,
       album: json['album'] as String?,
       albumId: json['albumId'] as String?,
@@ -183,7 +188,10 @@ class Album {
         id: json['id'] as String,
         playlistId: json['playlistId'] as String?,
         title: json['title'] as String,
-        artist: json['artist'] as String? ?? 'Unknown Artist',
+        artist: normalizeArtistString(
+          json['artist'] as String? ?? '',
+          fallback: 'Unknown Artist',
+        ),
         artistId: json['artistId'] as String?,
         year: json['year'] as int?,
         thumbnailUrl: json['thumbnailUrl'] as String? ?? '',

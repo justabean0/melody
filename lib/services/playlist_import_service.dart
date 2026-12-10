@@ -11,6 +11,7 @@ import 'package:sqflite/sqflite.dart';
 import '../models/browse_result.dart';
 import '../models/search_result.dart';
 import '../models/song.dart';
+import '../utils/artist_utils.dart';
 import 'database_service.dart';
 import 'innertube_service.dart';
 import 'playlist_transfer_service.dart';
@@ -393,6 +394,23 @@ class PlaylistImportService {
     final favoriteTimestamps = <String, DateTime>{};
     var skippedDuplicates = 0;
     final seenFavIds = <String>{};
+    final seenFavKeys = <String>{};
+
+    void addParsedFavorite(Song song, {String? createdAtRaw}) {
+      final identityKey = normalizeTrackIdentityKey(song.title, song.artist);
+      if (!seenFavIds.add(song.id) ||
+          (identityKey != null && !seenFavKeys.add(identityKey))) {
+        skippedDuplicates++;
+        return;
+      }
+      parsedFavorites.add(song);
+      if (createdAtRaw != null && createdAtRaw.isNotEmpty) {
+        final dt = DateTime.tryParse(createdAtRaw);
+        if (dt != null) {
+          favoriteTimestamps[song.id] = dt;
+        }
+      }
+    }
 
     if (rawFavorites is List) {
       for (final item in rawFavorites) {
@@ -400,18 +418,7 @@ class PlaylistImportService {
         final map = Map<String, dynamic>.from(item);
         final song = _songFromBackupMap(map);
         if (song == null) continue;
-        if (!seenFavIds.add(song.id)) {
-          skippedDuplicates++;
-          continue;
-        }
-        parsedFavorites.add(song);
-        final createdAtRaw = map['createdAt']?.toString();
-        if (createdAtRaw != null && createdAtRaw.isNotEmpty) {
-          final dt = DateTime.tryParse(createdAtRaw);
-          if (dt != null) {
-            favoriteTimestamps[song.id] = dt;
-          }
-        }
+        addParsedFavorite(song, createdAtRaw: map['createdAt']?.toString());
       }
     }
 
@@ -436,6 +443,12 @@ class PlaylistImportService {
             final song = _songFromBackupMap(Map<String, dynamic>.from(rawSong));
             if (song != null) songs.add(song);
           }
+        }
+        if (isCanonicalFavouritePlaylistTitle(title)) {
+          for (final song in songs) {
+            addParsedFavorite(song);
+          }
+          continue;
         }
         parsedPlaylists.add((
           title: title.isEmpty ? 'Imported Playlist' : title,
@@ -481,7 +494,10 @@ class PlaylistImportService {
     if (rawId.isEmpty) return null;
 
     final title = (map['title'] ?? '').toString().trim();
-    final artist = (map['artist'] ?? '').toString().trim();
+    final artist = normalizeArtistString(
+      (map['artist'] ?? '').toString(),
+      fallback: 'Unknown Artist',
+    );
     final rawThumb = (map['thumbnailUrl'] ?? '').toString().trim();
     final durationNum = map['duration'];
     final int duration = durationNum is int
@@ -493,7 +509,7 @@ class PlaylistImportService {
     return Song(
       id: rawId,
       title: title.isEmpty ? 'Unknown Track' : title,
-      artist: artist.isEmpty ? 'Unknown Artist' : artist,
+      artist: artist,
       artistId: map['artistId']?.toString(),
       album: map['album']?.toString(),
       albumId: map['albumId']?.toString(),
@@ -833,9 +849,13 @@ class PlaylistImportService {
       final rawId = row['id']?.toString().trim() ?? '';
       if (rawId.isEmpty) return null;
       final title = (row['title']?.toString() ?? '').trim();
-      final artist = artistCol != null
-          ? (row[artistCol]?.toString() ?? '').trim()
+      final rawArtist = artistCol != null
+          ? (row[artistCol]?.toString() ?? '')
           : '';
+      final artist = normalizeArtistString(
+        rawArtist,
+        fallback: 'Unknown Artist',
+      );
       int duration = 0;
       if (durationTextCol != null) {
         duration = _parseDurationSeconds(row[durationTextCol]);
@@ -848,7 +868,7 @@ class PlaylistImportService {
       return Song(
         id: rawId,
         title: title.isEmpty ? 'Unknown Track' : title,
-        artist: artist.isEmpty ? 'Unknown Artist' : artist,
+        artist: artist,
         duration: duration,
         thumbnailUrl: _resolveThumbnail(thumb, rawId),
       );
@@ -865,6 +885,8 @@ class PlaylistImportService {
       String? thumbnailUrl,
       List<Song> songs,
     })>[];
+    final likedSongs = <Song>[];
+    final likedTimestamps = <String, DateTime>{};
 
     final orderByClause = hasPosition ? 'm.position ASC, m.rowid ASC' : 'm.rowid ASC';
     for (final plRow in playlistRows) {
@@ -889,6 +911,11 @@ class PlaylistImportService {
         if (song != null) songs.add(song);
       }
 
+      if (isCanonicalFavouritePlaylistTitle(plName)) {
+        likedSongs.addAll(songs);
+        continue;
+      }
+
       importedPlaylists.add((
         title: plName.isEmpty ? 'Imported Playlist' : plName,
         description: null,
@@ -899,8 +926,6 @@ class PlaylistImportService {
     }
 
     // Read liked songs (Song.likedAt IS NOT NULL, excluding -1 dislike sentinel)
-    final likedSongs = <Song>[];
-    final likedTimestamps = <String, DateTime>{};
     if (likedAtCol != null) {
       final likedRows = await db.rawQuery(
         'SELECT * FROM "$songTable" WHERE "$likedAtCol" IS NOT NULL AND "$likedAtCol" >= 0 ORDER BY "$likedAtCol" DESC',
@@ -1013,11 +1038,15 @@ class PlaylistImportService {
       final title = (row['title']?.toString() ?? '').trim();
       final mappedArtists = songArtists[rawId];
       final fallbackArtist = inlineArtistCol != null
-          ? (row[inlineArtistCol]?.toString() ?? '').trim()
+          ? (row[inlineArtistCol]?.toString() ?? '')
           : '';
-      final artist = (mappedArtists != null && mappedArtists.isNotEmpty)
+      final rawArtist = (mappedArtists != null && mappedArtists.isNotEmpty)
           ? mappedArtists.join(', ')
-          : (fallbackArtist.isNotEmpty ? fallbackArtist : 'Unknown Artist');
+          : fallbackArtist;
+      final artist = normalizeArtistString(
+        rawArtist,
+        fallback: 'Unknown Artist',
+      );
       final duration =
           durationCol != null ? _parseDurationSeconds(row[durationCol]) : 0;
       final thumb = thumbCol != null ? (row[thumbCol]?.toString() ?? '').trim() : '';
@@ -1040,6 +1069,8 @@ class PlaylistImportService {
       String? thumbnailUrl,
       List<Song> songs,
     })>[];
+    final likedSongs = <Song>[];
+    final likedTimestamps = <String, DateTime>{};
 
     if (mapTable != null) {
       final mapCols = await _getTableColumns(db, mapTable);
@@ -1071,6 +1102,11 @@ class PlaylistImportService {
             if (song != null) songs.add(song);
           }
 
+          if (isCanonicalFavouritePlaylistTitle(plName)) {
+            likedSongs.addAll(songs);
+            continue;
+          }
+
           importedPlaylists.add((
             title: plName.isEmpty ? 'Imported Playlist' : plName,
             description: null,
@@ -1082,8 +1118,6 @@ class PlaylistImportService {
       }
     }
 
-    final likedSongs = <Song>[];
-    final likedTimestamps = <String, DateTime>{};
     if (likedCol != null) {
       final likedOrder = likedDateCol != null
           ? 'ORDER BY "$likedDateCol" DESC, rowid ASC'
@@ -1201,10 +1235,12 @@ class PlaylistImportService {
             hasPendingExtInf && pendingTitle.isNotEmpty
                 ? pendingTitle
                 : 'Track $videoId';
-        final resolvedArtist =
-            hasPendingExtInf && pendingArtist.isNotEmpty
-                ? pendingArtist
-                : 'Unknown Artist';
+        final resolvedArtist = hasPendingExtInf
+            ? normalizeArtistString(
+                pendingArtist,
+                fallback: 'Unknown Artist',
+              )
+            : 'Unknown Artist';
         tracks.add(
           ParsedTrackEntry.resolved(
             Song(
@@ -1218,11 +1254,15 @@ class PlaylistImportService {
         );
       } else {
         var title = hasPendingExtInf ? pendingTitle : '';
-        var artist = hasPendingExtInf ? pendingArtist : '';
+        var artist = hasPendingExtInf
+            ? normalizeArtistString(pendingArtist)
+            : '';
         if (title.isEmpty) {
           final derived = _deriveTitleArtistFromM3uTarget(line);
           title = derived.title;
-          if (artist.isEmpty) artist = derived.artist;
+          if (artist.isEmpty) {
+            artist = normalizeArtistString(derived.artist);
+          }
         }
         if (title.isNotEmpty) {
           tracks.add(
@@ -1267,7 +1307,7 @@ class PlaylistImportService {
     final split = _splitArtistAndTitle(displayPart);
     return (
       duration: duration,
-      artist: split.artist,
+      artist: normalizeArtistString(split.artist),
       title: split.title,
     );
   }
@@ -1465,12 +1505,7 @@ class PlaylistImportService {
       final rawMediaId = cell(row, mediaIdCol);
       final rawUrl = cell(row, urlCol);
       final title = cell(row, titleCol);
-      final rawArtist = cell(row, artistCol).replaceAll(';', ', ');
-      final artist = rawArtist
-          .split(',')
-          .map((a) => a.trim())
-          .where((a) => a.isNotEmpty)
-          .join(', ');
+      final artist = normalizeArtistString(cell(row, artistCol));
       final rawDuration = cell(row, durationCol);
       var duration = _parseDurationSeconds(rawDuration);
       if (durationInMs && duration > 0) {
@@ -1699,6 +1734,7 @@ class PlaylistImportService {
 
     final unmatchedLabels = <String>[];
     var totalUnmatched = 0;
+    final favoriteSongsToMerge = <Song>[];
     final playlistsToMerge = <({
       String title,
       String? description,
@@ -1711,7 +1747,12 @@ class PlaylistImportService {
       final songs = <Song>[];
       for (final entry in draft.tracks) {
         if (entry.resolvedSong != null) {
-          songs.add(entry.resolvedSong!);
+          final s = entry.resolvedSong!;
+          final cleanArtist = normalizeArtistString(
+            s.artist,
+            fallback: 'Unknown Artist',
+          );
+          songs.add(cleanArtist == s.artist ? s : s.copyWith(artist: cleanArtist));
           continue;
         }
         final key =
@@ -1720,6 +1761,10 @@ class PlaylistImportService {
         if (matched != null) {
           songs.add(
             matched.copyWith(
+              artist: normalizeArtistString(
+                matched.artist,
+                fallback: 'Unknown Artist',
+              ),
               duration:
                   matched.duration > 0 ? matched.duration : entry.duration,
               thumbnailUrl: matched.thumbnailUrl.isNotEmpty
@@ -1739,17 +1784,21 @@ class PlaylistImportService {
       }
 
       if (songs.isNotEmpty) {
-        playlistsToMerge.add((
-          title: draft.title,
-          description: null,
-          author: 'You',
-          thumbnailUrl: songs.first.thumbnailUrl,
-          songs: songs,
-        ));
+        if (isCanonicalFavouritePlaylistTitle(draft.title)) {
+          favoriteSongsToMerge.addAll(songs);
+        } else {
+          playlistsToMerge.add((
+            title: draft.title,
+            description: null,
+            author: 'You',
+            thumbnailUrl: songs.first.thumbnailUrl,
+            songs: songs,
+          ));
+        }
       }
     }
 
-    if (playlistsToMerge.isEmpty) {
+    if (favoriteSongsToMerge.isEmpty && playlistsToMerge.isEmpty) {
       return ImportResult(
         format: format,
         skippedUnmatched: totalUnmatched,
@@ -1766,14 +1815,25 @@ class PlaylistImportService {
         skipped: skippedCount,
       ),
     );
-    final merged = await DatabaseService.mergeImportedPlaylists(playlistsToMerge);
+    final favRes = favoriteSongsToMerge.isEmpty
+        ? (added: 0, skippedDuplicates: 0)
+        : await DatabaseService.mergeLikedSongs(favoriteSongsToMerge);
+    final merged = playlistsToMerge.isEmpty
+        ? (
+            playlistsCreated: 0,
+            playlistsMerged: 0,
+            tracksAdded: 0,
+            skippedDuplicates: 0,
+          )
+        : await DatabaseService.mergeImportedPlaylists(playlistsToMerge);
 
     return ImportResult(
       format: format,
       playlistsCreated: merged.playlistsCreated,
       playlistsMerged: merged.playlistsMerged,
       tracksAdded: merged.tracksAdded,
-      skippedDuplicates: merged.skippedDuplicates,
+      favoritesAdded: favRes.added,
+      skippedDuplicates: favRes.skippedDuplicates + merged.skippedDuplicates,
       skippedUnmatched: totalUnmatched,
       unmatchedTrackLabels: unmatchedLabels,
     );
@@ -1885,6 +1945,23 @@ class PlaylistImportService {
     final cleanTitle = fetched.title.trim().isNotEmpty
         ? fetched.title.trim()
         : 'YouTube Playlist';
+    final sanitizedSongs = fetched.songs.map((s) {
+      final cleanArtist = normalizeArtistString(
+        s.artist,
+        fallback: 'Unknown Artist',
+      );
+      return cleanArtist == s.artist ? s : s.copyWith(artist: cleanArtist);
+    }).toList();
+
+    if (isCanonicalFavouritePlaylistTitle(cleanTitle)) {
+      final favRes = await DatabaseService.mergeLikedSongs(sanitizedSongs);
+      return ImportResult(
+        format: ImportSourceFormat.youtubePlaylist,
+        favoritesAdded: favRes.added,
+        skippedDuplicates: favRes.skippedDuplicates,
+      );
+    }
+
     final merged = await DatabaseService.mergeImportedPlaylists([
       (
         title: cleanTitle,
@@ -1892,8 +1969,8 @@ class PlaylistImportService {
         author: fetched.author ?? 'YouTube Music',
         thumbnailUrl: fetched.thumbnailUrl.isNotEmpty
             ? fetched.thumbnailUrl
-            : fetched.songs.first.thumbnailUrl,
-        songs: fetched.songs,
+            : sanitizedSongs.first.thumbnailUrl,
+        songs: sanitizedSongs,
       ),
     ]);
 

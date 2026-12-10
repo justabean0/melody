@@ -191,8 +191,11 @@ class _SearchScreenState extends State<SearchScreen> {
                         onSelected: (_) {
                           if (search.filter == f) return;
                           search.setFilter(f);
-                          if (_controller.text.isNotEmpty) {
-                            search.performSearch(_controller.text);
+                          if (_controller.text.trim().isNotEmpty) {
+                            search.performSearch(
+                              _controller.text,
+                              recordHistory: false,
+                            );
                           }
                         },
                       ),
@@ -214,8 +217,11 @@ class _SearchScreenState extends State<SearchScreen> {
                 ),
               )
             else if (search.isLoading)
-              const Expanded(
-                child: SearchResultsSkeleton(),
+              Expanded(
+                child: SearchResultsSkeleton(
+                  key: ValueKey('search_skeleton_${search.filter.name}'),
+                  filter: search.filter,
+                ),
               )
             else
               Expanded(
@@ -443,7 +449,7 @@ class _SearchScreenState extends State<SearchScreen> {
                         ? _controller.text
                         : search.query;
                     if (q.trim().isNotEmpty) {
-                      search.performSearch(q);
+                      search.performSearch(q, recordHistory: false);
                     }
                   },
                   icon: const Icon(Icons.filter_alt_off_rounded, size: 18),

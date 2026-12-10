@@ -92,9 +92,24 @@ class DownloadService extends ChangeNotifier {
   final DownloadStreamResolver? _streamResolverOverride;
   final Directory? _tempDirOverride;
 
+  static const int maxConcurrentBulkDownloads = 2;
+
   final Map<String, TrackDownloadState> _states = {};
   final Map<String, String> _songToContentUri = {};
   final Map<String, String> _songToDisplayName = {};
+
+  bool _isBulkDownloading = false;
+  bool _bulkCancelRequested = false;
+  int _bulkCompletedCount = 0;
+  int _bulkTotalCount = 0;
+  int _bulkFailedCount = 0;
+  String? _bulkLabel;
+
+  bool get isBulkDownloading => _isBulkDownloading;
+  int get bulkCompletedCount => _bulkCompletedCount;
+  int get bulkTotalCount => _bulkTotalCount;
+  int get bulkFailedCount => _bulkFailedCount;
+  String? get bulkLabel => _bulkLabel;
 
   LocalAudioService get _localAudio => _localAudioOverride ?? LocalAudioService();
 
@@ -613,14 +628,130 @@ class DownloadService extends ChangeNotifier {
     }
   }
 
+  /// Downloads all eligible non-local, not-yet-downloaded tracks in [songs]
+  /// with bounded concurrency.
+  Future<({int downloaded, int alreadyDownloaded, int failed, bool cancelled})>
+      downloadSongs(
+    List<Song> songs, {
+    String? label,
+    int maxConcurrency = maxConcurrentBulkDownloads,
+  }) async {
+    if (_isBulkDownloading) {
+      return (
+        downloaded: 0,
+        alreadyDownloaded: 0,
+        failed: 0,
+        cancelled: false,
+      );
+    }
+
+    final seenIds = <String>{};
+    final pending = <Song>[];
+    var alreadyDownloaded = 0;
+
+    for (final song in songs) {
+      if (song.id.trim().isEmpty || !seenIds.add(song.id)) continue;
+      if (stateFor(song.id).status == DownloadStatus.downloading) continue;
+      if (song.isLocal || song.hasLocalSource || isSongDownloaded(song)) {
+        alreadyDownloaded++;
+        continue;
+      }
+      pending.add(song);
+    }
+
+    if (pending.isEmpty) {
+      return (
+        downloaded: 0,
+        alreadyDownloaded: alreadyDownloaded,
+        failed: 0,
+        cancelled: false,
+      );
+    }
+
+    _isBulkDownloading = true;
+    _bulkCancelRequested = false;
+    _bulkCompletedCount = 0;
+    _bulkTotalCount = pending.length;
+    _bulkFailedCount = 0;
+    _bulkLabel = label;
+    notifyListeners();
+
+    var downloaded = 0;
+    var failed = 0;
+    var wasCancelled = false;
+    var nextIndex = 0;
+    final workerCount = math.min(math.max(1, maxConcurrency), pending.length);
+
+    Future<void> runWorker() async {
+      while (true) {
+        if (_bulkCancelRequested) return;
+        final idx = nextIndex++;
+        if (idx >= pending.length) return;
+        final song = pending[idx];
+        final res = await downloadSong(song);
+        if (res.status == DownloadStatus.downloaded) {
+          downloaded++;
+        } else {
+          failed++;
+          _bulkFailedCount++;
+        }
+        _bulkCompletedCount++;
+        notifyListeners();
+      }
+    }
+
+    try {
+      await Future.wait(List.generate(workerCount, (_) => runWorker()));
+    } finally {
+      wasCancelled = _bulkCancelRequested;
+      _isBulkDownloading = false;
+      _bulkCancelRequested = false;
+      _bulkLabel = null;
+      notifyListeners();
+    }
+
+    return (
+      downloaded: downloaded,
+      alreadyDownloaded: alreadyDownloaded,
+      failed: failed,
+      cancelled: wasCancelled,
+    );
+  }
+
+  void cancelBulkDownload() {
+    if (!_isBulkDownloading) return;
+    _bulkCancelRequested = true;
+    notifyListeners();
+  }
+
   Future<void> removeDownload(String songId) async {
+    final persistedRecord = DatabaseService.getDownloadedTracks()[songId];
     final removedState = _states.remove(songId);
     final removedUri = _songToContentUri.remove(songId);
     _songToDisplayName.remove(songId);
-    _localAudio.removeDownloadMatch(songId);
+    final resolvedUri = removedUri ??
+        removedState?.filePath ??
+        persistedRecord?['contentUri']?.toString() ??
+        _localAudio
+            .lookupMatch(
+              Song(
+                id: songId,
+                title: persistedRecord?['title']?.toString() ?? '',
+                artist: persistedRecord?['artist']?.toString() ?? '',
+                thumbnailUrl: '',
+              ),
+            )
+            ?.contentUri;
+    _localAudio.removeDownloadMatch(songId, contentUri: resolvedUri);
     await DatabaseService.removeDownloadedTrackRecord(songId);
-    if (removedState != null || removedUri != null) {
+    if (removedState != null ||
+        removedUri != null ||
+        persistedRecord != null ||
+        resolvedUri != null) {
       notifyListeners();
+    }
+    if (resolvedUri != null && resolvedUri.isNotEmpty) {
+      await _localAudio.deleteTrackUri(resolvedUri);
     }
   }
 
@@ -638,6 +769,12 @@ class DownloadService extends ChangeNotifier {
     _states.clear();
     _songToContentUri.clear();
     _songToDisplayName.clear();
+    _isBulkDownloading = false;
+    _bulkCancelRequested = false;
+    _bulkCompletedCount = 0;
+    _bulkTotalCount = 0;
+    _bulkFailedCount = 0;
+    _bulkLabel = null;
     downloader = restoreDefaultPipeline ? _defaultDownloadPipeline : null;
     notifyListeners();
   }

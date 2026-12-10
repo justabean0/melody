@@ -221,6 +221,29 @@ object LocalAudioHandler {
                         }
                     }
                 }
+                "deleteFromMediaStore" -> {
+                    val rawUri = call.argument<String>("uri")
+                    if (rawUri.isNullOrBlank()) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    ioExecutor.execute {
+                        val deleted = try {
+                            val uri = Uri.parse(rawUri)
+                            if (uri.scheme == "file") {
+                                val path = uri.path
+                                !path.isNullOrEmpty() && File(path).let { it.exists() && it.delete() }
+                            } else {
+                                appContext.contentResolver.delete(uri, null, null) > 0
+                            }
+                        } catch (_: SecurityException) {
+                            false
+                        } catch (_: Exception) {
+                            false
+                        }
+                        mainHandler.post { result.success(deleted) }
+                    }
+                }
                 else -> result.notImplemented()
             }
         }

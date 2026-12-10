@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import '../models/song.dart';
+import '../utils/artist_utils.dart';
 import 'database_service.dart';
 
 class AudioPermissionStatus {
@@ -254,7 +255,10 @@ class LocalAudioService extends ChangeNotifier {
         title: cleanTitleInput.isNotEmpty
             ? cleanTitleInput
             : (displayStem.isNotEmpty ? displayStem : 'Unknown Track'),
-        artist: rawArtist.trim(),
+        artist: normalizeArtistString(
+          rawArtist,
+          fallback: 'Unknown Artist',
+        ),
       );
     }
 
@@ -266,7 +270,10 @@ class LocalAudioService extends ChangeNotifier {
             cleanTitleInput.contains(' - ');
         return (
           title: useParsedTitle ? fromDisplay.title : cleanTitleInput,
-          artist: fromDisplay.artist,
+          artist: normalizeArtistString(
+            fromDisplay.artist,
+            fallback: 'Unknown Artist',
+          ),
         );
       }
     }
@@ -274,7 +281,13 @@ class LocalAudioService extends ChangeNotifier {
     if (cleanTitleInput.isNotEmpty) {
       final fromTitle = parseTitleArtist(cleanTitleInput);
       if (!isUnknownArtist(fromTitle.artist)) {
-        return fromTitle;
+        return (
+          title: fromTitle.title,
+          artist: normalizeArtistString(
+            fromTitle.artist,
+            fallback: 'Unknown Artist',
+          ),
+        );
       }
       return (title: cleanTitleInput, artist: 'Unknown Artist');
     }
@@ -524,16 +537,49 @@ class LocalAudioService extends ChangeNotifier {
     _insertMatchIntoSecondaryMaps(match);
   }
 
-  /// Removes a deleted Melody download from the in-memory index.
-  void removeDownloadMatch(String songId) {
+  /// Deletes a downloaded Melody track from Android MediaStore / local storage.
+  Future<bool> deleteTrackUri(String contentUri) async {
+    final trimmed = contentUri.trim();
+    if (trimmed.isEmpty) return false;
+    try {
+      final res = await _channel.invokeMethod<bool>(
+        'deleteFromMediaStore',
+        {'uri': trimmed},
+      );
+      return res ?? false;
+    } on MissingPluginException {
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Removes a deleted Melody download from the in-memory index and scanned tracks.
+  void removeDownloadMatch(String songId, {String? contentUri}) {
     final removed = _videoIdIndex.remove(songId);
-    if (removed != null) {
-      _titleArtistIndex.removeWhere(
-        (_, m) => m.videoId == songId || m.contentUri == removed.contentUri,
-      );
-      _primaryTitleArtistIndex.removeWhere(
-        (_, m) => m.videoId == songId || m.contentUri == removed.contentUri,
-      );
+    final resolvedUri = contentUri ?? removed?.contentUri;
+    _titleArtistIndex.removeWhere(
+      (_, m) =>
+          m.videoId == songId ||
+          (resolvedUri != null && m.contentUri == resolvedUri),
+    );
+    _primaryTitleArtistIndex.removeWhere(
+      (_, m) =>
+          m.videoId == songId ||
+          (resolvedUri != null && m.contentUri == resolvedUri),
+    );
+    if (_tracks.isNotEmpty) {
+      final filtered = _tracks
+          .where(
+            (t) =>
+                t.videoId != songId &&
+                (resolvedUri == null || t.contentUri != resolvedUri),
+          )
+          .toList(growable: false);
+      if (filtered.length != _tracks.length) {
+        _tracks = List.unmodifiable(filtered);
+        notifyListeners();
+      }
     }
   }
 

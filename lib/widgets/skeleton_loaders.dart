@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../models/search_result.dart';
 
 /// Single coordinated shimmer animation driven by Theme.of(context).colorScheme.
 /// Respects MediaQuery.disableAnimationsOf(context) for reduced motion accessibility.
@@ -256,7 +257,7 @@ class _SkeletonMediaShelf extends StatelessWidget {
                         ),
                   const SizedBox(height: 7),
                   SkeletonBox(
-                    width: isCircle ? cardSize * 0.78 : cardSize * 0.78,
+                    width: cardSize * 0.78,
                     height: 13,
                     borderRadius: BorderRadius.circular(4),
                   ),
@@ -517,11 +518,163 @@ class PodcastsFeedSkeleton extends StatelessWidget {
   }
 }
 
-/// Layout-matched skeleton loader for Search results.
-/// Renders Top Result hero card with trailing circular play button,
-/// borderless Songs rows, 80dp circular Artists row, and Albums shelf.
+class _SkeletonSectionHeader extends StatelessWidget {
+  final double width;
+  final EdgeInsetsGeometry padding;
+
+  const _SkeletonSectionHeader({
+    required this.width,
+    this.padding = const EdgeInsets.fromLTRB(16, 16, 16, 8),
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: padding,
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: SkeletonBox(
+          width: width,
+          height: 20,
+          borderRadius: BorderRadius.circular(6),
+        ),
+      ),
+    );
+  }
+}
+
+/// Layout-matched skeleton loader for Search results per [SearchFilter] tab.
 class SearchResultsSkeleton extends StatelessWidget {
-  const SearchResultsSkeleton({super.key});
+  final SearchFilter filter;
+
+  const SearchResultsSkeleton({
+    super.key,
+    this.filter = SearchFilter.all,
+  });
+
+  List<Widget> _buildChildrenForFilter(ColorScheme colorScheme) {
+    switch (filter) {
+      case SearchFilter.songs:
+      case SearchFilter.videos:
+        return [
+          _SkeletonSectionHeader(
+            width: filter == SearchFilter.songs ? 68 : 74,
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 6),
+          ),
+          ...List.generate(
+            8,
+            (i) => _SkeletonSongRow(seedIndex: i),
+          ),
+        ];
+      case SearchFilter.albums:
+      case SearchFilter.playlists:
+        return [
+          _SkeletonSectionHeader(
+            width: filter == SearchFilter.albums ? 78 : 84,
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 10),
+          ),
+          const _SkeletonMediaShelf(
+            cardSize: 138,
+            showSecondCaptionLine: true,
+            itemCount: 4,
+          ),
+        ];
+      case SearchFilter.artists:
+        return const [
+          _SkeletonSectionHeader(
+            width: 72,
+            padding: EdgeInsets.fromLTRB(16, 14, 16, 10),
+          ),
+          _SkeletonMediaShelf(
+            cardSize: 80,
+            isCircle: true,
+            showSecondCaptionLine: false,
+            itemCount: 5,
+          ),
+        ];
+      case SearchFilter.all:
+        return [
+          const _SkeletonSectionHeader(
+            width: 96,
+            padding: EdgeInsets.fromLTRB(16, 12, 16, 8),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16.0),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                color: colorScheme.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Row(
+                children: [
+                  SkeletonBox(
+                    width: 56,
+                    height: 56,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SkeletonBox(
+                          width: 150,
+                          height: 16,
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        const SizedBox(height: 6),
+                        SkeletonBox(
+                          width: 105,
+                          height: 12,
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  const SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: Center(
+                      child: SkeletonBox.circle(size: 42),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const _SkeletonSectionHeader(
+            width: 68,
+            padding: EdgeInsets.fromLTRB(16, 16, 16, 6),
+          ),
+          ...List.generate(
+            4,
+            (i) => _SkeletonSongRow(seedIndex: i),
+          ),
+          const _SkeletonSectionHeader(
+            width: 72,
+            padding: EdgeInsets.fromLTRB(16, 14, 16, 10),
+          ),
+          const _SkeletonMediaShelf(
+            cardSize: 80,
+            isCircle: true,
+            showSecondCaptionLine: false,
+            itemCount: 4,
+          ),
+          const _SkeletonSectionHeader(
+            width: 78,
+            padding: EdgeInsets.fromLTRB(16, 16, 16, 10),
+          ),
+          const _SkeletonMediaShelf(
+            cardSize: 138,
+            showSecondCaptionLine: true,
+            itemCount: 3,
+          ),
+        ];
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -534,129 +687,7 @@ class SearchResultsSkeleton extends StatelessWidget {
         child: ListView(
           physics: const AlwaysScrollableScrollPhysics(),
           padding: EdgeInsets.only(bottom: bottomPadding),
-          children: [
-            // Section Header: Top Result
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: SkeletonBox(
-                  width: 96,
-                  height: 20,
-                  borderRadius: BorderRadius.circular(6),
-                ),
-              ),
-            ),
-
-            // Top Result Hero Card (56dp artwork + title/subtitle + 42dp play button circle)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16.0),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                decoration: BoxDecoration(
-                  color: colorScheme.surfaceContainerLow,
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                child: Row(
-                  children: [
-                    SkeletonBox(
-                      width: 56,
-                      height: 56,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    const SizedBox(width: 14),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          SkeletonBox(
-                            width: 150,
-                            height: 16,
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                          const SizedBox(height: 6),
-                          SkeletonBox(
-                            width: 105,
-                            height: 12,
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    const SizedBox(
-                      width: 48,
-                      height: 48,
-                      child: Center(
-                        child: SkeletonBox.circle(size: 42),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-
-            // Section Header: Songs
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 16, 16, 6),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: SkeletonBox(
-                  width: 68,
-                  height: 20,
-                  borderRadius: BorderRadius.circular(6),
-                ),
-              ),
-            ),
-
-            // Borderless Song Rows
-            ...List.generate(
-              4,
-              (i) => _SkeletonSongRow(seedIndex: i),
-            ),
-
-            // Section Header: Artists
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: SkeletonBox(
-                  width: 72,
-                  height: 20,
-                  borderRadius: BorderRadius.circular(6),
-                ),
-              ),
-            ),
-
-            // 80dp Circular Artists Row
-            const _SkeletonMediaShelf(
-              cardSize: 80,
-              isCircle: true,
-              showSecondCaptionLine: false,
-              itemCount: 4,
-            ),
-
-            // Section Header: Albums
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 16, 16, 10),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: SkeletonBox(
-                  width: 78,
-                  height: 20,
-                  borderRadius: BorderRadius.circular(6),
-                ),
-              ),
-            ),
-
-            // 138dp Albums Carousel
-            const _SkeletonMediaShelf(
-              cardSize: 138,
-              showSecondCaptionLine: true,
-              itemCount: 3,
-            ),
-          ],
+          children: _buildChildrenForFilter(colorScheme),
         ),
       ),
     );

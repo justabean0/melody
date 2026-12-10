@@ -1163,7 +1163,7 @@ PlaylistName,MediaId,Title,Artists,Duration,ThumbnailUrl
     });
 
     testWidgets(
-      'Library empty state exposes Import Playlists and PlaylistDetailsSheet exposes Export Playlist',
+      'Library empty state exposes Import Playlists and full-screen PlaylistDetailScreen exposes Export Playlist',
       (tester) async {
         final library = LibraryProvider();
         await tester.pumpWidget(
@@ -1190,10 +1190,12 @@ PlaylistName,MediaId,Title,Artists,Duration,ThumbnailUrl
         await tester.pumpAndSettle();
 
         expect(
-          find.byKey(const Key('playlist_sheet_export_button')),
+          find.byKey(const Key('playlist_detail_menu_button')),
           findsOneWidget,
         );
-        await tester.tap(find.byKey(const Key('playlist_sheet_export_button')));
+        await tester.tap(find.byKey(const Key('playlist_detail_menu_button')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('playlist_detail_export_menu_item')));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('export_playlist_sheet')), findsOneWidget);
       },

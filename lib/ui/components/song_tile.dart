@@ -7,6 +7,7 @@ import '../../models/song.dart';
 import '../../providers/playback_provider.dart';
 import '../../providers/library_provider.dart';
 import '../../services/database_service.dart';
+import '../../services/download_service.dart';
 import '../../utils/thumbnail_utils.dart';
 
 class SongTile extends StatelessWidget {
@@ -20,6 +21,8 @@ class SongTile extends StatelessWidget {
   final String? badgeLabel;
   final bool badgeHighlighted;
   final bool recordSearchSelection;
+  final bool showDownloadAction;
+  final DownloadService? downloadService;
 
   const SongTile({
     super.key,
@@ -33,16 +36,42 @@ class SongTile extends StatelessWidget {
     this.badgeLabel,
     this.badgeHighlighted = false,
     this.recordSearchSelection = false,
+    this.showDownloadAction = false,
+    this.downloadService,
   });
 
   @override
   Widget build(BuildContext context) {
+    final canDownload =
+        showDownloadAction && !song.isLocal && !song.hasLocalSource;
+    if (!canDownload) {
+      return _buildTile(context, downloadService: null);
+    }
+    final activeDownloadService = downloadService ?? DownloadService();
+    return ListenableBuilder(
+      listenable: activeDownloadService,
+      builder: (context, _) => _buildTile(
+        context,
+        downloadService: activeDownloadService,
+      ),
+    );
+  }
+
+  Widget _buildTile(
+    BuildContext context, {
+    required DownloadService? downloadService,
+  }) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final thumbCachePx = ThumbnailUtils.memCacheDimension(context, 48);
     final equalizerColor = colorScheme.brightness == Brightness.dark
         ? colorScheme.primary
         : HSLColor.fromColor(colorScheme.primary).withLightness(0.72).toColor();
+    final dlState = downloadService?.stateFor(song.id);
+    final isDownloading = dlState?.status == DownloadStatus.downloading;
+    final isDownloaded = downloadService != null &&
+        (dlState?.status == DownloadStatus.downloaded ||
+            downloadService.isSongDownloaded(song));
 
     return Selector<PlaybackProvider, ({bool isCurrent, bool isPlaying})>(
       selector: (_, playback) {
@@ -135,7 +164,7 @@ class SongTile extends StatelessWidget {
               color: isCurrent ? colorScheme.primary : colorScheme.onSurface,
             ),
           ),
-          subtitle: badgeLabel != null
+          subtitle: (badgeLabel != null || isDownloading || isDownloaded)
               ? Row(
                   children: [
                     Flexible(
@@ -151,30 +180,54 @@ class SongTile extends StatelessWidget {
                         ),
                       ),
                     ),
-                    const SizedBox(width: 6),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 1.5,
-                      ),
-                      decoration: BoxDecoration(
-                        color: badgeHighlighted
-                            ? colorScheme.primaryContainer
-                            : colorScheme.surfaceContainerHighest,
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                      child: Text(
-                        badgeLabel!,
-                        maxLines: 1,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w600,
-                          color: badgeHighlighted
-                              ? colorScheme.onPrimaryContainer
-                              : colorScheme.onSurfaceVariant,
+                    if (isDownloading) ...[
+                      const SizedBox(width: 6),
+                      SizedBox(
+                        key: Key('song_tile_downloading_indicator_${song.id}'),
+                        width: 12,
+                        height: 12,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 1.8,
+                          value: (dlState?.progress ?? 0) > 0
+                              ? dlState!.progress
+                              : null,
                         ),
                       ),
-                    ),
+                    ] else if (isDownloaded) ...[
+                      const SizedBox(width: 6),
+                      Icon(
+                        Icons.download_done_rounded,
+                        key: Key('song_tile_downloaded_icon_${song.id}'),
+                        size: 15,
+                        color: colorScheme.primary,
+                      ),
+                    ],
+                    if (badgeLabel != null) ...[
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: badgeHighlighted
+                              ? colorScheme.primaryContainer
+                              : colorScheme.surfaceContainerHighest,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          badgeLabel!,
+                          maxLines: 1,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                            color: badgeHighlighted
+                                ? colorScheme.onPrimaryContainer
+                                : colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 )
               : Text(
@@ -192,7 +245,7 @@ class SongTile extends StatelessWidget {
             tooltip: 'Track options',
             icon: Icon(Icons.more_vert_rounded, color: colorScheme.onSurfaceVariant),
             constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-            onSelected: (value) {
+            onSelected: (value) async {
               final playback = context.read<PlaybackProvider>();
               final library = context.read<LibraryProvider>();
               if (value == 'play_next') {
@@ -217,6 +270,44 @@ class SongTile extends StatelessWidget {
                 library.toggleLike(song);
               } else if (value == 'add_playlist') {
                 _showAddToPlaylistDialog(context, song);
+              } else if (value == 'download' && downloadService != null) {
+                final messenger = ScaffoldMessenger.maybeOf(context);
+                final res = await downloadService.downloadSong(song);
+                if (!context.mounted) return;
+                messenger?.hideCurrentSnackBar();
+                if (res.status == DownloadStatus.downloaded) {
+                  messenger?.showSnackBar(
+                    SnackBar(
+                      content: Text('Downloaded "${song.title}"'),
+                      behavior: SnackBarBehavior.floating,
+                    ),
+                  );
+                } else if (res.status == DownloadStatus.failed) {
+                  messenger?.showSnackBar(
+                    SnackBar(
+                      content: Text('Download failed for "${song.title}"'),
+                      behavior: SnackBarBehavior.floating,
+                    ),
+                  );
+                } else {
+                  messenger?.showSnackBar(
+                    const SnackBar(
+                      content: Text('Offline downloads are unavailable right now.'),
+                      behavior: SnackBarBehavior.floating,
+                    ),
+                  );
+                }
+              } else if (value == 'remove_download' && downloadService != null) {
+                await downloadService.removeDownload(song.id);
+                if (!context.mounted) return;
+                final messenger = ScaffoldMessenger.maybeOf(context);
+                messenger?.hideCurrentSnackBar();
+                messenger?.showSnackBar(
+                  SnackBar(
+                    content: Text('Removed download for "${song.title}"'),
+                    behavior: SnackBarBehavior.floating,
+                  ),
+                );
               } else if (value == 'remove_from_playlist') {
                 onRemoveFromPlaylist?.call();
               }
@@ -225,26 +316,41 @@ class SongTile extends StatelessWidget {
               const PopupMenuItem(
                 value: 'play_next',
                 child: Row(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
                     Icon(Icons.playlist_play_rounded, size: 20),
                     SizedBox(width: 12),
-                    Text('Play Next'),
+                    Flexible(
+                      child: Text(
+                        'Play Next',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
                   ],
                 ),
               ),
               const PopupMenuItem(
                 value: 'add_queue',
                 child: Row(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
                     Icon(Icons.queue_music_rounded, size: 20),
                     SizedBox(width: 12),
-                    Text('Add to Queue'),
+                    Flexible(
+                      child: Text(
+                        'Add to Queue',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
                   ],
                 ),
               ),
               PopupMenuItem(
                 value: 'like',
                 child: Row(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
                     Icon(
                       isLiked ? Icons.favorite : Icons.favorite_border,
@@ -252,24 +358,70 @@ class SongTile extends StatelessWidget {
                       size: 20,
                     ),
                     const SizedBox(width: 12),
-                    Text(isLiked ? 'Remove from Favorites' : 'Add to Favorites'),
+                    Flexible(
+                      child: Text(
+                        isLiked
+                            ? 'Remove from Favorites'
+                            : 'Add to Favorites',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
                   ],
                 ),
               ),
               const PopupMenuItem(
                 value: 'add_playlist',
                 child: Row(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
                     Icon(Icons.playlist_add, size: 20),
                     SizedBox(width: 12),
-                    Text('Add to Playlist'),
+                    Flexible(
+                      child: Text(
+                        'Add to Playlist',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
                   ],
                 ),
               ),
+              if (downloadService != null)
+                PopupMenuItem(
+                  key: Key('song_tile_download_menu_item_${song.id}'),
+                  value: isDownloaded ? 'remove_download' : 'download',
+                  enabled: !isDownloading,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        isDownloading
+                            ? Icons.downloading_rounded
+                            : (isDownloaded
+                                ? Icons.download_done_rounded
+                                : Icons.download_rounded),
+                        color: isDownloaded ? colorScheme.primary : null,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 12),
+                      Flexible(
+                        child: Text(
+                          isDownloading
+                              ? 'Downloading (${((dlState?.progress ?? 0) * 100).round()}%)'
+                              : (isDownloaded ? 'Remove Download' : 'Download'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               if (onRemoveFromPlaylist != null)
                 PopupMenuItem(
                   value: 'remove_from_playlist',
                   child: Row(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
                       Icon(
                         Icons.delete_outline,
@@ -277,7 +429,13 @@ class SongTile extends StatelessWidget {
                         size: 20,
                       ),
                       const SizedBox(width: 12),
-                      Text(removeFromPlaylistLabel ?? 'Remove from playlist'),
+                      Flexible(
+                        child: Text(
+                          removeFromPlaylistLabel ?? 'Remove from playlist',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
                     ],
                   ),
                 ),

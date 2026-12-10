@@ -1683,7 +1683,7 @@ void main() {
       await tester.tap(find.text('Roadtrip Mix'));
       await tester.pumpAndSettle();
 
-      expect(find.text('3 tracks'), findsOneWidget);
+      expect(find.text('3 songs'), findsOneWidget);
       expect(find.text('Track Alpha'), findsOneWidget);
       expect(find.text('Track Beta'), findsOneWidget);
       expect(find.text('Track Gamma'), findsOneWidget);
@@ -1732,7 +1732,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Track Beta'), findsNothing);
-      expect(find.text('2 tracks'), findsOneWidget);
+      expect(find.text('2 songs'), findsOneWidget);
       expect(
         library.playlists.first.songs.map((s) => s.id).toList(),
         equals(['pl_s1', 'pl_s3']),
@@ -1758,7 +1758,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Track Gamma'), findsNothing);
-      expect(find.text('1 track'), findsOneWidget);
+      expect(find.text('1 song'), findsOneWidget);
       expect(
         library.playlists.first.songs.map((s) => s.id).toList(),
         equals(['pl_s1']),
