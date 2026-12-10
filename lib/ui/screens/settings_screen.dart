@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
-import '../../config/build_flags.dart';
 import '../../providers/theme_provider.dart';
 import '../../services/audio_cache_service.dart';
 import '../../services/audio_service.dart';
@@ -35,6 +34,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   bool _isBatteryUnrestricted = true;
   bool _backgroundPlayback = false;
   late bool _autoBackupEnabled;
+  late bool _verboseDiagnostics;
 
   @override
   void initState() {
@@ -45,6 +45,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     _autoCheckUpdates = DatabaseService.getAutoCheckUpdates();
     _updateSource = DatabaseService.getUpdateSource();
     _autoBackupEnabled = DatabaseService.getAutoBackupEnabled();
+    _verboseDiagnostics = DatabaseService.getVerboseDiagnostics();
     PlaylistTransferService().lastAutoBackupNotifier.value =
         DatabaseService.getLastAutoBackupAt();
     DatabaseService.getBackgroundPlaybackEnabled().then((val) {
@@ -921,72 +922,92 @@ class _SettingsScreenState extends State<SettingsScreen>
               ],
             ),
 
-            if (kIsDiagnosticsEnabled) ...[
-              const SizedBox(height: 14),
-              // Card 7: Diagnostics & Debugging
-              _SettingsSectionCard(
-                title: 'Diagnostics & Debugging',
-                children: [
-                  ListTile(
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 2,
-                    ),
-                    leading: Icon(
-                      Icons.bug_report_outlined,
-                      color: colorScheme.onSurfaceVariant,
-                    ),
-                    title: const Text('Diagnostics & System Logs'),
-                    subtitle: Text(
-                      'Inspect runtime logs, copy error reports, and monitor streaming',
-                      style: TextStyle(color: colorScheme.onSurfaceVariant),
-                    ),
-                    trailing: ValueListenableBuilder<int>(
-                      valueListenable: LogService.logCountNotifier,
-                      builder: (context, _, __) {
-                        final errCount = LogService.errorCount;
-                        if (errCount > 0) {
-                          return Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 3,
+            const SizedBox(height: 14),
+            // Card 7: Diagnostics & Debugging
+            _SettingsSectionCard(
+              title: 'Diagnostics & Debugging',
+              children: [
+                SwitchListTile(
+                  key: const Key('settings_verbose_diagnostics_switch'),
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 2,
+                  ),
+                  secondary: Icon(
+                    Icons.monitor_heart_outlined,
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                  title: const Text('Verbose Diagnostic Capture'),
+                  subtitle: Text(
+                    'Record detailed playback and resolver debug logs in addition to lightweight breadcrumbs',
+                    style: TextStyle(color: colorScheme.onSurfaceVariant),
+                  ),
+                  value: _verboseDiagnostics,
+                  onChanged: (val) async {
+                    setState(() => _verboseDiagnostics = val);
+                    await DatabaseService.setVerboseDiagnostics(val);
+                  },
+                ),
+                ListTile(
+                  key: const Key('settings_diagnostics_screen_tile'),
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 2,
+                  ),
+                  leading: Icon(
+                    Icons.bug_report_outlined,
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                  title: const Text('Diagnostics & System Logs'),
+                  subtitle: Text(
+                    'View, copy, export, or clear runtime logs and breadcrumbs',
+                    style: TextStyle(color: colorScheme.onSurfaceVariant),
+                  ),
+                  trailing: ValueListenableBuilder<int>(
+                    valueListenable: LogService.logCountNotifier,
+                    builder: (context, _, __) {
+                      final errCount = LogService.errorCount;
+                      if (errCount > 0) {
+                        return Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: colorScheme.errorContainer,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: colorScheme.error.withValues(alpha: 0.45),
+                              width: 1,
                             ),
-                            decoration: BoxDecoration(
-                              color: colorScheme.errorContainer,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(
-                                color: colorScheme.error.withValues(alpha: 0.45),
-                                width: 1,
-                              ),
+                          ),
+                          child: Text(
+                            '$errCount error${errCount > 1 ? "s" : ""}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: colorScheme.onErrorContainer,
+                              fontWeight: FontWeight.bold,
                             ),
-                            child: Text(
-                              '$errCount error${errCount > 1 ? "s" : ""}',
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: colorScheme.onErrorContainer,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          );
-                        }
-                        return Icon(
-                          Icons.chevron_right_rounded,
-                          color: colorScheme.onSurfaceVariant,
+                          ),
                         );
-                      },
-                    ),
-                    onTap: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => const DiagnosticsScreen(),
-                        ),
+                      }
+                      return Icon(
+                        Icons.chevron_right_rounded,
+                        color: colorScheme.onSurfaceVariant,
                       );
                     },
                   ),
-                ],
-              ),
-            ],
+                  onTap: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => const DiagnosticsScreen(),
+                      ),
+                    );
+                  },
+                ),
+              ],
+            ),
 
             const SizedBox(height: 14),
 

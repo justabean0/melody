@@ -30,6 +30,10 @@ class UpdateService {
   static const MethodChannel _channel = MethodChannel('com.melody.music/updater');
   static final http.Client _httpClient = http.Client();
 
+  @visibleForTesting
+  static http.Client? clientOverride;
+  static http.Client get _client => clientOverride ?? _httpClient;
+
   /// Default application version matching pubspec.yaml
   static const String appVersion = '1.2.4';
   static const int appBuildNumber = 20;
@@ -152,7 +156,7 @@ class UpdateService {
 
     try {
       final uri = Uri.parse(sourceUrl.trim());
-      final res = await _httpClient.get(uri, headers: {
+      final res = await _client.get(uri, headers: {
         'Accept': 'application/vnd.github.v3+json, application/json',
         'User-Agent': 'Melody-Music-App/1.0',
       }).timeout(const Duration(seconds: 8));
@@ -179,7 +183,8 @@ class UpdateService {
         changelog = data['body'] as String? ?? 'Bug fixes and performance improvements.';
 
         final assets = data['assets'] as List<dynamic>? ?? [];
-        final targetUrl = selectTargetApkAsset(assets, isDebug: isDebug);
+        final targetUrl = selectTargetApkAsset(assets, isDebug: isDebug) ??
+            selectTargetApkAsset(assets, isDebug: false);
         final htmlUrl = data['html_url'] as String? ?? '';
 
         if (targetUrl != null && targetUrl.isNotEmpty) {
@@ -207,7 +212,8 @@ class UpdateService {
               ? (data['debugDownloadUrl'] as String)
               : (data['diagDownloadUrl'] as String? ?? '');
           apkSize = data['debugApkSize'] as int? ?? data['diagApkSize'] as int?;
-        } else {
+        }
+        if (downloadUrl.isEmpty) {
           downloadUrl = (data['releaseDownloadUrl'] as String? ?? '').isNotEmpty
               ? (data['releaseDownloadUrl'] as String)
               : (data['downloadUrl'] as String? ?? '');

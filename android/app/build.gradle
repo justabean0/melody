@@ -32,6 +32,7 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        resValue "string", "app_name", "Melody"
     }
 
     signingConfigs {
@@ -44,20 +45,6 @@ android {
                 enableV1Signing = true
                 enableV2Signing = true
             }
-        }
-    }
-
-    flavorDimensions = ["edition"]
-    productFlavors {
-        standard {
-            dimension = "edition"
-            resValue "string", "app_name", "Melody"
-        }
-        diag {
-            dimension = "edition"
-            applicationIdSuffix = ".debug"
-            versionNameSuffix = "-debug"
-            resValue "string", "app_name", "Melody (Debug)"
         }
     }
 

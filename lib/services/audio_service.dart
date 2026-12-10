@@ -57,6 +57,7 @@ class MelodyAudioService {
   final Set<String> _sessionPlayedIds = {};
   final Set<String> _sessionPlayedNormalizedKeys = {};
   final Set<String> _sessionSkippedIds = {};
+  final Set<String> _sessionSkippedArtists = {};
   final List<Song> _sessionNonSkippedTracks = [];
   Song? _lastCompletedTrack;
   bool _currentTrackWasAutoplay = false;
@@ -132,6 +133,10 @@ class MelodyAudioService {
   @visibleForTesting
   Set<String> get autoplayQueuedIdsForTesting =>
       Set.unmodifiable(_autoplayQueuedIds);
+
+  @visibleForTesting
+  Set<String> get sessionSkippedArtistsForTesting =>
+      Set.unmodifiable(_sessionSkippedArtists);
 
   /// Returns true if [songId] was explicitly queued by the user.
   bool isUserQueued(String songId) => _userQueuedIds.contains(songId);
@@ -1136,6 +1141,10 @@ class MelodyAudioService {
 
   void _recordNonSkippedSessionTrack(Song song) {
     if (song.isPodcast || _sessionSkippedIds.contains(song.id)) return;
+    final ak = RecommendationService.primaryArtistKey(song.artist);
+    if (ak.isNotEmpty) {
+      _sessionSkippedArtists.remove(ak);
+    }
     _sessionNonSkippedTracks.removeWhere((s) => s.id == song.id);
     _sessionNonSkippedTracks.add(song);
     if (_sessionNonSkippedTracks.length > 20) {
@@ -1147,6 +1156,13 @@ class MelodyAudioService {
     _sessionSkippedIds.add(song.id);
     if (_sessionSkippedIds.length > 100) {
       _sessionSkippedIds.remove(_sessionSkippedIds.first);
+    }
+    final ak = RecommendationService.primaryArtistKey(song.artist);
+    if (ak.isNotEmpty) {
+      _sessionSkippedArtists.add(ak);
+      if (_sessionSkippedArtists.length > 50) {
+        _sessionSkippedArtists.remove(_sessionSkippedArtists.first);
+      }
     }
     _sessionNonSkippedTracks.removeWhere((s) => s.id == song.id);
   }
@@ -1215,6 +1231,13 @@ class MelodyAudioService {
       ...extraExcludeIds,
     };
     final excludeNormalized = Set<String>.from(_sessionPlayedNormalizedKeys);
+    for (final q in _queue) {
+      final normTitle = RecommendationService.normalizeTrackKey(q.title);
+      if (normTitle.isNotEmpty) {
+        final ak = RecommendationService.primaryArtistKey(q.artist);
+        excludeNormalized.add(ak.isNotEmpty ? '$normTitle|$ak' : normTitle);
+      }
+    }
     final slidingSeeds = _sessionNonSkippedTracks.length > 5
         ? _sessionNonSkippedTracks.sublist(_sessionNonSkippedTracks.length - 5)
         : List<Song>.from(_sessionNonSkippedTracks);
@@ -1252,6 +1275,7 @@ class MelodyAudioService {
                   recentArtists: recentArtists,
                   excludeIds: excludeIds,
                   excludeNormalizedKeys: excludeNormalized,
+                  skippedArtists: Set<String>.from(_sessionSkippedArtists),
                 ));
       _inflightAutoplayFuture = future;
     }
@@ -1411,6 +1435,7 @@ class MelodyAudioService {
       ..clear()
       ..addAll(autoplayQueuedIds);
     _sessionSkippedIds.clear();
+    _sessionSkippedArtists.clear();
     _sessionNonSkippedTracks
       ..clear()
       ..addAll(sessionNonSkippedTracks);
@@ -1593,10 +1618,36 @@ class MelodyAudioService {
     _inflightAutoplayFuture = null;
     _inflightAutoplaySeedId = null;
 
-    final reseedTrack = _lastCompletedTrack ??
-        (_sessionNonSkippedTracks.isNotEmpty
-            ? _sessionNonSkippedTracks.last
-            : skippedTrack);
+    Song selectReseedTrack() {
+      final completed = _lastCompletedTrack;
+      if (completed != null &&
+          completed.id != skippedTrack.id &&
+          !_sessionSkippedIds.contains(completed.id)) {
+        return completed;
+      }
+      for (final candidate in _sessionNonSkippedTracks.reversed) {
+        if (candidate.id != skippedTrack.id &&
+            !_sessionSkippedIds.contains(candidate.id)) {
+          return candidate;
+        }
+      }
+      final profile = RecommendationService.getUserTasteProfile();
+      for (final seed in [...profile.topSeedSongs, ...DatabaseService.getLikedSongs()]) {
+        if (seed.isPodcast ||
+            seed.id == skippedTrack.id ||
+            _sessionSkippedIds.contains(seed.id)) {
+          continue;
+        }
+        final ak = RecommendationService.primaryArtistKey(seed.artist);
+        if (ak.isNotEmpty && _sessionSkippedArtists.contains(ak)) {
+          continue;
+        }
+        return seed;
+      }
+      return skippedTrack;
+    }
+
+    final reseedTrack = selectReseedTrack();
 
     void restoreUnplayedAutoplayFallback() {
       if (_isDisposed || _autoplayClearedByUser || droppedAutoplayTracks.isEmpty) {

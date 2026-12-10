@@ -17,14 +17,25 @@ class InnerTubeService {
   static final http.Client _client = http.Client();
   static final yt.YoutubeExplode _ytExplode = yt.YoutubeExplode();
   static const int maxQuickPicksCacheEntries = 24;
+  static const int maxRadioCacheEntries = 64;
   static final LinkedHashMap<String, List<Song>> _quickPicksMemoryCache =
       LinkedHashMap<String, List<Song>>();
   static final Map<String, DateTime> _quickPicksCacheTimestamp = {};
   static final Map<String, int> _quickPicksTasteVersion = {};
   static const Duration _cacheTtl = Duration(minutes: 3);
+  static const Duration _radioCacheTtl = Duration(minutes: 45);
+  static final LinkedHashMap<
+      String,
+      ({({List<Song> songs, String? relatedBrowseId}) value, DateTime cachedAt})>
+      _watchNextMemoryCache = LinkedHashMap();
+  static final LinkedHashMap<String, ({List<Song> value, DateTime cachedAt})>
+      _relatedTabMemoryCache = LinkedHashMap();
 
   @visibleForTesting
   static int get quickPicksMemoryCacheLength => _quickPicksMemoryCache.length;
+
+  @visibleForTesting
+  static int get watchNextMemoryCacheLength => _watchNextMemoryCache.length;
 
   static const String podcastShowsSearchParams =
       'EgWKAQJQAWoSEBEQBRAQEAMQBBAKEBUQCRAO';
@@ -165,14 +176,18 @@ class InnerTubeService {
     };
 
     try {
-      final response = await _httpClient.post(
-        Uri.parse('$_baseUrl/browse'),
-        headers: _headers(gl: effectiveGl),
-        body: jsonEncode(body),
-      );
+      final response = await _httpClient
+          .post(
+            Uri.parse('$_baseUrl/browse'),
+            headers: _headers(gl: effectiveGl),
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 8));
 
       if (response.statusCode == 200) {
         return jsonDecode(response.body) as Map<String, dynamic>?;
+      } else if (response.statusCode == 403 || response.statusCode == 429) {
+        AntiBotService.tripOnBotDetected('Browse HTTP ${response.statusCode}');
       }
     } catch (e) {
       debugPrint('InnerTubeService._browse failed for $browseId: $e');
@@ -1185,10 +1200,20 @@ class InnerTubeService {
 
       final dur = _extractDurationFromRenderer(item);
 
-      final musicVideoType = item['musicVideoType']?.toString() ??
+      final musicVideoType = watchEndpoint?['watchEndpointMusicSupportedConfigs']
+                  ?['watchEndpointMusicConfig']?['musicVideoType']
+              ?.toString() ??
+          playNav?['watchEndpoint']?['watchEndpointMusicSupportedConfigs']
+                  ?['watchEndpointMusicConfig']?['musicVideoType']
+              ?.toString() ??
+          item['musicVideoType']?.toString() ??
           playNav?['musicVideoType']?.toString() ??
           navEndpoint?['musicVideoType']?.toString();
-      final isVideo = musicVideoType != null && musicVideoType != 'MUSIC_VIDEO_TYPE_ATV';
+      final isPodcast = _isPodcastEpisodeMetadata(item) ||
+          musicVideoType == 'MUSIC_VIDEO_TYPE_PODCAST_EPISODE';
+      final isVideo = musicVideoType != null &&
+          musicVideoType != 'MUSIC_VIDEO_TYPE_ATV' &&
+          !isPodcast;
 
       return Song(
         id: videoId,
@@ -1198,6 +1223,7 @@ class InnerTubeService {
         duration: dur,
         thumbnailUrl: thumbUrl,
         isVideo: isVideo,
+        isPodcast: isPodcast,
       );
     }
 
@@ -2348,11 +2374,55 @@ class InnerTubeService {
     }).toList();
   }
 
-  /// Clears in-memory quick picks cache
+  /// Clears in-memory quick picks and radio/related caches
   static void clearQuickPicksCache() {
     _quickPicksMemoryCache.clear();
     _quickPicksCacheTimestamp.clear();
     _quickPicksTasteVersion.clear();
+    clearRadioAndRelatedCache();
+  }
+
+  /// Clears per-seed WatchNext radio (`RDAMVM`) and Related-tab caches.
+  static void clearRadioAndRelatedCache() {
+    _watchNextMemoryCache.clear();
+    _relatedTabMemoryCache.clear();
+  }
+
+  static void _pruneLruCache<T>(
+    LinkedHashMap<String, ({T value, DateTime cachedAt})> cache,
+    DateTime now,
+  ) {
+    cache.removeWhere(
+      (_, entry) => now.difference(entry.cachedAt) >= _radioCacheTtl,
+    );
+  }
+
+  static T? _getLruCache<T>(
+    LinkedHashMap<String, ({T value, DateTime cachedAt})> cache,
+    String key,
+  ) {
+    final now = DateTime.now();
+    _pruneLruCache(cache, now);
+    final cached = cache.remove(key);
+    if (cached != null && now.difference(cached.cachedAt) < _radioCacheTtl) {
+      cache[key] = cached;
+      return cached.value;
+    }
+    return null;
+  }
+
+  static void _saveLruCache<T>(
+    LinkedHashMap<String, ({T value, DateTime cachedAt})> cache,
+    String key,
+    T value,
+  ) {
+    final now = DateTime.now();
+    _pruneLruCache(cache, now);
+    cache.remove(key);
+    while (cache.length >= maxRadioCacheEntries) {
+      cache.remove(cache.keys.first);
+    }
+    cache[key] = (value: value, cachedAt: now);
   }
 
   static void _pruneQuickPicksMemoryCache(DateTime now) {
@@ -2499,10 +2569,15 @@ class InnerTubeService {
         final pageType = endpoint?['browseEndpointContextSupportedConfigs']
                 ?['browseEndpointContextMusicConfig']?['pageType']
             ?.toString();
+        final tabTitle = (tabRenderer['title']?.toString() ??
+                _runsToText(tabRenderer['title']))
+            .trim()
+            .toLowerCase();
         if (endpointBrowseId != null &&
             endpointBrowseId.isNotEmpty &&
             (pageType == 'MUSIC_PAGE_TYPE_TRACK_RELATED' ||
-                endpointBrowseId.startsWith('MPTRt_'))) {
+                endpointBrowseId.startsWith('MPTRt_') ||
+                tabTitle == 'related')) {
           relatedBrowseId ??= endpointBrowseId;
         }
 
@@ -2512,8 +2587,15 @@ class InnerTubeService {
         if (playlistContents != null) {
           for (final item in playlistContents) {
             if (item is! Map<String, dynamic>) continue;
-            final renderer = item['playlistPanelVideoRenderer'] as Map<String, dynamic>?;
+            final renderer =
+                item['playlistPanelVideoRenderer'] as Map<String, dynamic>? ??
+                    item['playlistPanelVideoWrapperRenderer']?['primaryRenderer']
+                        ?['playlistPanelVideoRenderer'] as Map<String, dynamic>?;
             if (renderer == null) continue;
+            if (renderer['unplayableText'] != null ||
+                renderer['isAvailable'] == false) {
+              continue;
+            }
 
             final videoId = renderer['videoId']?.toString() ??
                 renderer['navigationEndpoint']?['watchEndpoint']?['videoId']?.toString() ??
@@ -2582,6 +2664,16 @@ class InnerTubeService {
 
     final effectiveGl = (gl != null && gl.isNotEmpty) ? gl : _gl;
     final effectiveHl = (hl != null && hl.isNotEmpty) ? hl : _hl;
+    final cacheKey = '$cleanId:$effectiveGl:$effectiveHl';
+
+    final cached = _getLruCache(_watchNextMemoryCache, cacheKey);
+    if (cached != null) {
+      return cached;
+    }
+
+    if (AntiBotService.isSafeModeActive) {
+      return (songs: const <Song>[], relatedBrowseId: null);
+    }
 
     try {
       if (effectiveGl == 'IN' && visitorData == null) {
@@ -2608,13 +2700,51 @@ class InnerTubeService {
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
         if (data is Map<String, dynamic>) {
-          return parseWatchNextResponse(data);
+          final parsed = parseWatchNextResponse(data);
+          if (parsed.songs.isNotEmpty || parsed.relatedBrowseId != null) {
+            _saveLruCache(
+              _watchNextMemoryCache,
+              cacheKey,
+              (
+                songs: List<Song>.unmodifiable(parsed.songs),
+                relatedBrowseId: parsed.relatedBrowseId,
+              ),
+            );
+          }
+          return parsed;
         }
+      } else if (response.statusCode == 403 || response.statusCode == 429) {
+        AntiBotService.tripOnBotDetected('WatchNext HTTP ${response.statusCode}');
       }
     } catch (e) {
       debugPrint('InnerTubeService.getWatchNextMix failed for $cleanId: $e');
     }
     return (songs: const <Song>[], relatedBrowseId: null);
+  }
+
+  /// Fetches clean collaborative radio tracks from InnerTube `next` (`RDAMVM<videoId>`),
+  /// filtering out the seed track, podcasts, unavailable items, and non-music compilations.
+  static Future<List<Song>> getRadioMix(
+    String videoId, {
+    int limit = 25,
+    String? gl,
+    String? hl,
+  }) async {
+    final cleanId = videoId.trim();
+    if (cleanId.isEmpty || limit <= 0) return const [];
+
+    final mix = await getWatchNextMix(cleanId, gl: gl, hl: hl);
+    final filtered = <Song>[];
+    final seenIds = <String>{cleanId};
+
+    for (final song in mix.songs) {
+      if (song.isPodcast) continue;
+      if (!RecommendationService.isSingleSong(song)) continue;
+      if (!seenIds.add(song.id)) continue;
+      filtered.add(song);
+      if (filtered.length >= limit) break;
+    }
+    return sanitizeSongs(filtered);
   }
 
   /// Browses a track's related tab (`MPTRt_...`) to extract "You might also like" songs.
@@ -2623,9 +2753,28 @@ class InnerTubeService {
     String? gl,
     String? hl,
   }) async {
-    if (browseId.trim().isEmpty) return const [];
+    final cleanBrowseId = browseId.trim();
+    if (cleanBrowseId.isEmpty) return const [];
+
+    final effectiveGl = (gl != null && gl.isNotEmpty) ? gl : _gl;
+    final effectiveHl = (hl != null && hl.isNotEmpty) ? hl : _hl;
+    final cacheKey = '$cleanBrowseId:$effectiveGl:$effectiveHl';
+
+    final cached = _getLruCache(_relatedTabMemoryCache, cacheKey);
+    if (cached != null) {
+      return cached;
+    }
+
+    if (AntiBotService.isSafeModeActive) {
+      return const [];
+    }
+
     try {
-      final response = await _browse(browseId: browseId, gl: gl, hl: hl);
+      final response = await _browse(
+        browseId: cleanBrowseId,
+        gl: effectiveGl,
+        hl: effectiveHl,
+      );
       if (response == null) return const [];
 
       final sections = _extractSectionListContents(response);
@@ -2646,17 +2795,70 @@ class InnerTubeService {
           final dynamic parsed = listItem != null
               ? _parseMusicResponsiveListItemRenderer(listItem)
               : (twoRow != null ? _parseMusicTwoRowItemRenderer(twoRow) : null);
-          if (parsed is Song && seenIds.add(parsed.id)) {
+          if (parsed is Song &&
+              !parsed.isPodcast &&
+              RecommendationService.isSingleSong(parsed) &&
+              seenIds.add(parsed.id)) {
             songs.add(parsed);
           }
         }
       }
 
-      return sanitizeSongs(songs);
+      final sanitized = sanitizeSongs(songs);
+      if (sanitized.isNotEmpty) {
+        _saveLruCache(
+          _relatedTabMemoryCache,
+          cacheKey,
+          List<Song>.unmodifiable(sanitized),
+        );
+      }
+      return sanitized;
     } catch (e) {
-      debugPrint('InnerTubeService.browseRelatedTracks failed for $browseId: $e');
+      debugPrint('InnerTubeService.browseRelatedTracks failed for $cleanBrowseId: $e');
       return const [];
     }
+  }
+
+  /// Pulls "You might also like" songs & similar-artist tracks via `next` -> Related tab `browse`,
+  /// gracefully falling back to `RDAMVM<videoId>` radio tracks if absent or rate-limited.
+  static Future<List<Song>> getRelatedTracks(
+    String videoId, {
+    int limit = 25,
+    String? gl,
+    String? hl,
+  }) async {
+    final cleanId = videoId.trim();
+    if (cleanId.isEmpty || limit <= 0) return const [];
+
+    final mix = await getWatchNextMix(cleanId, gl: gl, hl: hl);
+    final combined = <Song>[];
+    final seenIds = <String>{cleanId};
+
+    List<Song> relatedTabSongs = const [];
+    if (mix.relatedBrowseId != null &&
+        mix.relatedBrowseId!.isNotEmpty &&
+        !AntiBotService.isSafeModeActive) {
+      relatedTabSongs = await browseRelatedTracks(
+        mix.relatedBrowseId!,
+        gl: gl,
+        hl: hl,
+      );
+    }
+
+    void collect(Iterable<Song> source) {
+      for (final s in source) {
+        if (combined.length >= limit) break;
+        if (s.isPodcast || !RecommendationService.isSingleSong(s)) continue;
+        if (seenIds.add(s.id)) {
+          combined.add(s);
+        }
+      }
+    }
+
+    collect(relatedTabSongs);
+    collect(mix.songs);
+
+    return sanitizeSongs(combined);
   }
 
   /// Get related songs for Radio / Auto-mix queue using InnerTube `next` + `MPTRt_` related tracks.
@@ -2665,31 +2867,12 @@ class InnerTubeService {
     String? gl,
     String? hl,
   }) async {
-    final mix = await getWatchNextMix(videoId, gl: gl, hl: hl);
-    final combined = <Song>[];
-    final seenIds = <String>{videoId};
-
-    List<Song> relatedTabSongs = const [];
-    if (mix.relatedBrowseId != null && mix.relatedBrowseId!.isNotEmpty) {
-      relatedTabSongs = await browseRelatedTracks(
-        mix.relatedBrowseId!,
-        gl: gl,
-        hl: hl,
-      );
+    final relatedTracks = await getRelatedTracks(videoId, gl: gl, hl: hl);
+    if (relatedTracks.isNotEmpty) {
+      return relatedTracks;
     }
 
-    for (final s in relatedTabSongs) {
-      if (seenIds.add(s.id)) combined.add(s);
-    }
-    for (final s in mix.songs) {
-      if (seenIds.add(s.id)) combined.add(s);
-    }
-
-    if (combined.isNotEmpty) {
-      return sanitizeSongs(combined);
-    }
-
-    if (clientOverride == null) {
+    if (clientOverride == null && !AntiBotService.isSafeModeActive) {
       try {
         final video = await _ytExplode.videos.get(yt.VideoId(videoId));
         final related = await _ytExplode.videos.getRelatedVideos(video);

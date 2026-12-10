@@ -3,7 +3,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
-import 'config/build_flags.dart';
 import 'providers/playback_provider.dart';
 import 'providers/library_provider.dart';
 import 'providers/theme_provider.dart';
@@ -35,7 +34,7 @@ void main() async {
 
   FlutterError.onError = (FlutterErrorDetails details) {
     FlutterError.presentError(details);
-    if (kIsDiagnosticsEnabled) {
+    if (LogService.isDiagnosticsEnabled) {
       LogService.recordBreadcrumb(
         'Flutter error: ${details.summary}',
         category: 'error',
@@ -50,7 +49,7 @@ void main() async {
   };
 
   PlatformDispatcher.instance.onError = (Object err, StackTrace stack) {
-    if (kIsDiagnosticsEnabled) {
+    if (LogService.isDiagnosticsEnabled) {
       LogService.recordBreadcrumb(
         'Platform async error: $err',
         category: 'error',

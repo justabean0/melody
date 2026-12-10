@@ -2,9 +2,10 @@
 .SYNOPSIS
     Melody App Release & In-App Update Publisher
 .DESCRIPTION
-    Builds (or reuses with -SkipBuild) production and debug APKs, verifies package
-    metadata and Play Protect permissions via aapt, updates release files safely
-    without UTF-8 BOM, pushes git changes and tags, and publishes to GitHub Releases.
+    Builds (or reuses with -SkipBuild) the unified production release APK,
+    verifies package metadata and Play Protect permissions via aapt, updates release
+    files safely without UTF-8 BOM, pushes git changes and tags, and publishes to
+    GitHub Releases.
 #>
 
 param(
@@ -186,50 +187,30 @@ if ($LASTEXITCODE -ne 0) {
 }
 Write-Host "All tests and static analysis passed." -ForegroundColor Green
 
-# 2. Compile or reuse Standard Release & Diag Release APKs
-$rawStandardApkPath = "$ProjectDir\build\app\outputs\flutter-apk\app-standard-release.apk"
+# 2. Compile or reuse Unified Release APK
 $releaseApkPath = "$ProjectDir\build\app\outputs\flutter-apk\app-release.apk"
-$rawDiagApkPath = "$ProjectDir\build\app\outputs\flutter-apk\app-diag-release.apk"
-$debugApkPath = "$ProjectDir\build\app\outputs\flutter-apk\melody-debug.apk"
 
 if ($SkipBuild) {
-    Write-Host "`n-SkipBuild enabled: reusing existing standard and diag release APKs..." -ForegroundColor Yellow
+    Write-Host "`n-SkipBuild enabled: reusing existing release APK..." -ForegroundColor Yellow
 } else {
-    Write-Host "`n[1/2] Compiling standard release APK (flavor: standard)..." -ForegroundColor Cyan
-    & flutter build apk --release --flavor standard
+    Write-Host "`nCompiling unified release APK..." -ForegroundColor Cyan
+    & flutter build apk --release
     if ($LASTEXITCODE -ne 0) {
-        Write-Error "Failed to build standard release APK (exit $LASTEXITCODE)!"
-        exit 1
-    }
-
-    Write-Host "`n[2/2] Compiling diag release APK (flavor: diag, ENABLE_DIAGNOSTICS=true)..." -ForegroundColor Cyan
-    & flutter build apk --release --flavor diag --dart-define=ENABLE_DIAGNOSTICS=true
-    if ($LASTEXITCODE -ne 0) {
-        Write-Error "Failed to build diag release APK (exit $LASTEXITCODE)!"
+        Write-Error "Failed to build release APK (exit $LASTEXITCODE)!"
         exit 1
     }
 }
 
-if (-not (Test-Path $rawStandardApkPath)) {
-    Write-Error "Standard release APK was not found at $rawStandardApkPath"
-    exit 1
-}
-if (-not (Test-Path $rawDiagApkPath)) {
-    Write-Error "Diag release APK was not found at $rawDiagApkPath"
+if (-not (Test-Path $releaseApkPath)) {
+    Write-Error "Release APK was not found at $releaseApkPath"
     exit 1
 }
 
-Copy-Item -Path $rawStandardApkPath -Destination $releaseApkPath -Force
 $releaseApkItem = Get-Item $releaseApkPath
 $releaseSizeMB = [math]::Round($releaseApkItem.Length / 1MB, 2)
 Write-Host "[SUCCESS] Prepared release APK: $releaseApkPath ($releaseSizeMB MB)" -ForegroundColor Green
 
-Copy-Item -Path $rawDiagApkPath -Destination $debugApkPath -Force
-$debugApkItem = Get-Item $debugApkPath
-$debugSizeMB = [math]::Round($debugApkItem.Length / 1MB, 2)
-Write-Host "[SUCCESS] Prepared debug APK: $debugApkPath ($debugSizeMB MB)" -ForegroundColor Green
-
-# 3. AAPT Verification of both APKs (metadata + Play Protect permission gate)
+# 3. AAPT Verification of release APK (metadata + Play Protect permission gate)
 Write-Host "`nVerifying APK version metadata and permissions via aapt..." -ForegroundColor Cyan
 $aaptPath = $null
 if ($env:ANDROID_HOME -and (Test-Path "$env:ANDROID_HOME\build-tools")) {
@@ -295,7 +276,6 @@ function Verify-ApkMetadata {
 }
 
 Verify-ApkMetadata -ApkFilePath $releaseApkPath -ExpectedPackageName "com.melody.music" -ExpectedVersionName "$Version" -ExpectedVersionCode "$buildNum"
-Verify-ApkMetadata -ApkFilePath $debugApkPath -ExpectedPackageName "com.melody.music.debug" -ExpectedVersionName "$Version-debug" -ExpectedVersionCode "$buildNum"
 
 # 4. Generate version.json manifest (UTF-8 without BOM)
 $manifestObj = [ordered]@{
@@ -303,10 +283,8 @@ $manifestObj = [ordered]@{
     buildNumber = $buildNum
     releaseName = "Melody v${Version}"
     downloadUrl = "https://github.com/justabean0/melody/releases/download/v${Version}/app-release.apk"
-    debugDownloadUrl = "https://github.com/justabean0/melody/releases/download/v${Version}/melody-debug.apk"
     changelog = $Changelog
     apkSize = $releaseApkItem.Length
-    debugApkSize = $debugApkItem.Length
 }
 $manifestPath = "$ProjectDir\build\version.json"
 $manifestDir = Split-Path -Parent $manifestPath
@@ -374,24 +352,17 @@ if ($LASTEXITCODE -ne 0) {
 }
 Write-Host "Pushed tag v${Version} to GitHub." -ForegroundColor Green
 
-# 6. Publish to GitHub Release (strict sequential asset upload order)
+# 6. Publish to GitHub Release
 if ($AutoUpload) {
     Write-Host "`nGitHub CLI detected. Publishing release v${Version}..." -ForegroundColor Cyan
-    Write-Host "  [1/2] Creating release with app-release.apk..." -ForegroundColor Cyan
+    Write-Host "  Uploading app-release.apk..." -ForegroundColor Cyan
     & gh release create "v${Version}" "$releaseApkPath" --title "Melody v${Version}" --notes "$Changelog"
     if ($LASTEXITCODE -ne 0) {
         Write-Error "gh release create failed (exit $LASTEXITCODE)!"
         exit 1
     }
 
-    Write-Host "  [2/2] Uploading melody-debug.apk..." -ForegroundColor Cyan
-    & gh release upload "v${Version}" "$debugApkPath"
-    if ($LASTEXITCODE -ne 0) {
-        Write-Error "gh release upload failed (exit $LASTEXITCODE)!"
-        exit 1
-    }
-
-    Write-Host "`n[SUCCESS] Release published to GitHub! Assets uploaded sequentially: app-release.apk (1st), melody-debug.apk (2nd)." -ForegroundColor Green
+    Write-Host "`n[SUCCESS] Release published to GitHub! Asset uploaded: app-release.apk." -ForegroundColor Green
     exit 0
 }
 
@@ -401,11 +372,11 @@ Write-Host "`nOpening GitHub release page in your browser..." -ForegroundColor Y
 Write-Host "URL: $newReleaseUrl" -ForegroundColor Cyan
 Start-Process $newReleaseUrl
 
-Write-Host "`nOpening File Explorer to your release APKs..." -ForegroundColor Yellow
+Write-Host "`nOpening File Explorer to your release APK..." -ForegroundColor Yellow
 Start-Process explorer.exe -ArgumentList "/select,$releaseApkPath"
 
 Write-Host "`nNext steps to publish:" -ForegroundColor Green
 Write-Host "1. In the opened GitHub webpage, verify Tag is 'v${Version}'."
-Write-Host "2. Drag and drop 'app-release.apk' and 'melody-debug.apk' into the 'Attach binaries' box."
+Write-Host "2. Drag and drop 'app-release.apk' into the 'Attach binaries' box."
 Write-Host "3. Click 'Publish release'!"
 Write-Host "`nOnce published, all Melody apps will detect and install updates automatically!" -ForegroundColor Green

@@ -9,6 +9,7 @@ import '../models/song.dart';
 import '../utils/artist_utils.dart';
 import 'battery_service.dart';
 import 'local_audio_service.dart';
+import 'log_service.dart';
 
 class PlaybackSession {
   final Song song;
@@ -206,6 +207,7 @@ class DatabaseService {
   static const String _downloadedTracksKey = 'melody_downloaded_tracks_v1';
   static const String _autoBackupEnabledKey = 'melody_auto_backup_enabled';
   static const String _lastAutoBackupMsKey = 'melody_last_auto_backup_ms';
+  static const String _verboseDiagnosticsKey = 'melody_verbose_diagnostics_enabled';
   static const String _feedCacheVersion = 'v4';
 
   static String _feedCacheKey(String cacheKey) => 'melody_feed_cache_${_feedCacheVersion}_$cacheKey';
@@ -253,6 +255,7 @@ class DatabaseService {
   static Future<void> init({String? dbName}) async {
     _prefs = await SharedPreferences.getInstance();
     musicLanguagesNotifier.value = getMusicLanguages();
+    LogService.setVerboseCaptureEnabled(getVerboseDiagnostics());
 
     if (_db == null) {
       try {
@@ -2193,6 +2196,15 @@ class DatabaseService {
       _prefs?.getInt(_lastUpdateCheckKey) ?? 0;
   static Future<void> setLastUpdateCheck(int timestamp) async =>
       await _prefs?.setInt(_lastUpdateCheckKey, timestamp);
+
+  // --- Diagnostics ---
+  static bool getVerboseDiagnostics() =>
+      _prefs?.getBool(_verboseDiagnosticsKey) ?? false;
+
+  static Future<void> setVerboseDiagnostics(bool val) async {
+    await _prefs?.setBool(_verboseDiagnosticsKey, val);
+    LogService.setVerboseCaptureEnabled(val);
+  }
 
   // --- Battery Optimization Prompt ---
   static bool hasShownBatteryOptPrompt() =>

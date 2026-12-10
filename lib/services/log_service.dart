@@ -126,25 +126,61 @@ class LogService {
   static final ValueNotifier<int> logCountNotifier = ValueNotifier<int>(0);
   static bool _initialized = false;
   static bool _isLogging = false;
+  static bool _verboseCaptureEnabled = false;
+  static DebugPrintCallback? _originalDebugPrint;
+  static FlutterExceptionHandler? _originalFlutterErrorOnError;
+  static bool Function(Object, StackTrace)? _originalPlatformDispatcherOnError;
 
   @visibleForTesting
   static bool? debugOverrideDiagnosticsEnabled;
 
+  @visibleForTesting
+  static void resetForTesting() {
+    if (_originalDebugPrint != null) {
+      debugPrint = _originalDebugPrint!;
+      _originalDebugPrint = null;
+    }
+    if (_originalFlutterErrorOnError != null || _initialized) {
+      FlutterError.onError = _originalFlutterErrorOnError;
+      _originalFlutterErrorOnError = null;
+    }
+    if (_originalPlatformDispatcherOnError != null || _initialized) {
+      PlatformDispatcher.instance.onError = _originalPlatformDispatcherOnError;
+      _originalPlatformDispatcherOnError = null;
+    }
+    _initialized = false;
+    _isLogging = false;
+    _verboseCaptureEnabled = false;
+    debugOverrideDiagnosticsEnabled = null;
+    clear();
+  }
+
   static bool get isDiagnosticsEnabled =>
       debugOverrideDiagnosticsEnabled ?? kIsDiagnosticsEnabled;
+
+  static bool get verboseCaptureEnabled => _verboseCaptureEnabled;
+
+  static void setVerboseCaptureEnabled(bool enabled) {
+    _verboseCaptureEnabled = enabled;
+  }
 
   static void init() {
     if (_initialized) return;
     _initialized = true;
 
-    // Intercept debugPrint so standard Flutter logs flow into our diagnostic buffer
+    // Intercept debugPrint only when verbose diagnostic capture is enabled
+    // so normal playback stays zero-overhead.
     final originalDebugPrint = debugPrint;
+    _originalDebugPrint = originalDebugPrint;
     debugPrint = (String? message, {int? wrapWidth}) {
       if (_isLogging) {
         originalDebugPrint(message, wrapWidth: wrapWidth);
         return;
       }
-      if (isDiagnosticsEnabled && message != null && message.trim().isNotEmpty) {
+      if (isDiagnosticsEnabled &&
+          _verboseCaptureEnabled &&
+          message != null &&
+          message.trim().isNotEmpty) {
         _isLogging = true;
         try {
           log(message, tag: _detectTag(message));
@@ -157,6 +193,7 @@ class LogService {
 
     // Capture uncaught Flutter framework widget errors
     final originalOnError = FlutterError.onError;
+    _originalFlutterErrorOnError = originalOnError;
     FlutterError.onError = (FlutterErrorDetails details) {
       if (originalOnError != null) {
         originalOnError(details);
@@ -178,6 +215,7 @@ class LogService {
     };
 
     // Capture uncaught platform / async errors
+    _originalPlatformDispatcherOnError = PlatformDispatcher.instance.onError;
     PlatformDispatcher.instance.onError = (Object err, StackTrace stack) {
       if (isDiagnosticsEnabled) {
         recordBreadcrumb(
@@ -194,8 +232,8 @@ class LogService {
       return false;
     };
 
-    if (isDiagnosticsEnabled) {
-      info('LogService initialized. Real-time diagnostic logging active.', tag: 'LogService');
+    if (isDiagnosticsEnabled && _verboseCaptureEnabled) {
+      info('LogService initialized. Verbose diagnostic logging active.', tag: 'LogService');
     }
   }
 
@@ -212,6 +250,7 @@ class LogService {
 
   static void log(String message, {String tag = 'App', LogLevel level = LogLevel.info}) {
     if (!isDiagnosticsEnabled) return;
+    if (level == LogLevel.debug && !_verboseCaptureEnabled) return;
     LogLevel detectedLevel = level;
     final lower = message.toLowerCase();
     if (message.contains('🛑') || lower.contains('error') || lower.contains('failed') || lower.contains('exception')) {
@@ -226,6 +265,11 @@ class LogService {
       tag: tag,
       message: message,
     ));
+  }
+
+  static void debug(String message, {String tag = 'App'}) {
+    if (!isDiagnosticsEnabled || !_verboseCaptureEnabled) return;
+    _addEntry(LogEntry(timestamp: DateTime.now(), level: LogLevel.debug, tag: tag, message: message));
   }
 
   static void info(String message, {String tag = 'App'}) =>
@@ -291,9 +335,9 @@ class LogService {
 
   static String getSystemSummary() {
     final activeProfile = InnerTubeVersionManager.currentProfile;
-    final modeStr = kEnableDiagnostics
-        ? "RELEASE (Diagnostics Enabled)"
-        : (kDebugMode ? "DEBUG" : "RELEASE (Standard)");
+    final modeStr = _verboseCaptureEnabled
+        ? 'Unified (Verbose Capture On)'
+        : 'Unified (Lightweight)';
     final antiBotStatus = AntiBotService.isSafeModeActive
         ? "ACTIVE (${AntiBotService.activeReason ?? 'Cooldown'})"
         : "Inactive";

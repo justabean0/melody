@@ -1,9 +1,3 @@
-import 'package:flutter/foundation.dart';
-
-/// Compile-time build flags configured via `--dart-define`
-const bool kEnableDiagnostics =
-    bool.fromEnvironment('ENABLE_DIAGNOSTICS', defaultValue: false);
-
-/// Whether diagnostic tools, system logs, and upload flows are enabled.
-/// Active in debug builds or when `--dart-define=ENABLE_DIAGNOSTICS=true` is passed.
-const bool kIsDiagnosticsEnabled = kEnableDiagnostics || kDebugMode;
+/// Whether diagnostic tools, system logs, and upload flows are available.
+/// Always enabled in the unified Melody build; runtime capture stays lightweight by default.
+const bool kIsDiagnosticsEnabled = true;

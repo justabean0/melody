@@ -200,21 +200,21 @@ class RecommendationService {
   }
 
   static final RegExp _versionMarkerRegex = RegExp(
-    r'(?:\(|\[|[-–|]\s*|\s+)(?:official\b|lyric\b|audio\b|video\b|live\b|acoustic\b|remix\b|slowed\b|reverb\b|sped\s*up\b|nightcore\b|8d\b|lofi\b|lo-fi\b|instrumental\b|cover\b|version\b|radio\s*edit\b)',
+    r'(?:\(|\[|[-–|]\s*|\s+)(?:official\b|lyrics?\b|audio\b|video\b|live\b|acoustic\b|remix\b|slowed\b|reverb\b|sped\s*up\b|speed\s*up\b|nightcore\b|8d\b|lofi\b|lo-fi\b|instrumental\b|cover\b|version\b|radio\s*edit\b|unplugged\b|karaoke\b|bootleg\b)',
     caseSensitive: false,
   );
 
   static bool _hasVersionMarker(String title) =>
       _versionMarkerRegex.hasMatch(title);
 
-  /// Normalizes a track title for version deduplication (strips live/acoustic/remix/slowed/reverb/video tags).
+  /// Normalizes a track title for version deduplication (strips live/acoustic/remix/slowed/reverb/8D/sped-up/lyric-video tags).
   static String normalizeTrackKey(String title) {
     var normalized = title.toLowerCase();
     normalized = normalized.replaceAll(RegExp(r'\([^)]*\)'), ' ');
     normalized = normalized.replaceAll(RegExp(r'\[[^\]]*\]'), ' ');
     normalized = normalized.replaceAll(
       RegExp(
-        r'\s*[-–|]\s*(?:official\b|lyric\b|audio\b|video\b|live\b|acoustic\b|remix\b|slowed\b|reverb\b|sped\s*up\b|nightcore\b|8d\b|lofi\b|lo-fi\b|instrumental\b|cover\b|version\b|radio\s*edit\b).*$',
+        r'\s*[-–|]\s*(?:official\b|lyrics?\b|audio\b|video\b|live\b|acoustic\b|remix\b|slowed\b|reverb\b|sped\s*up\b|speed\s*up\b|nightcore\b|8d\b|lofi\b|lo-fi\b|instrumental\b|cover\b|version\b|radio\s*edit\b|unplugged\b|karaoke\b|bootleg\b).*$',
       ),
       ' ',
     );
@@ -222,7 +222,7 @@ class RecommendationService {
     normalized = normalized.replaceAll(RegExp(r'\s+'), ' ').trim();
     normalized = normalized.replaceAll(
       RegExp(
-        r'\s+(?:(?:slowed(?:\s*(?:and|n)?\s*reverb)?|reverb|remix|acoustic|sped\s*up|nightcore|8d(?:\s*audio)?|lofi(?:\s*version)?|lo\s*fi(?:\s*version)?|live(?:\s*version|\s*session)?|instrumental|radio\s*edit)(?:\s+(?:version|mix|edit|audio))*)$',
+        r'\s+(?:(?:slowed(?:\s*(?:and|n)?\s*reverb)?|reverb|remix|acoustic|sped\s*up|speed\s*up|nightcore|8d(?:\s*audio)?|lofi(?:\s*version)?|lo\s*fi(?:\s*version)?|live(?:\s*version|\s*session)?|instrumental|radio\s*edit|official\s*(?:lyric|audio|video)|lyric\s*video|lyrics)(?:\s+(?:version|mix|edit|audio|video))*)$',
       ),
       '',
     ).trim();
@@ -993,23 +993,16 @@ class RecommendationService {
     }
 
     try {
-      final mix = await InnerTubeService.getWatchNextMix(
+      final graphRelated = await InnerTubeService.getRelatedTracks(
         recentSong.id,
+        limit: 20,
         gl: gl,
         hl: hl,
       );
-      if (mix.relatedBrowseId != null && mix.relatedBrowseId!.isNotEmpty) {
-        final tabRelated = await InnerTubeService.browseRelatedTracks(
-          mix.relatedBrowseId!,
-          gl: gl,
-          hl: hl,
-        );
-        collect(tabRelated);
-      }
-      collect(mix.songs);
+      collect(graphRelated);
     } catch (_) {}
 
-    if (related.length < 6) {
+    if (related.length < 3) {
       try {
         final cleanArtist = InnerTubeService.cleanArtistText(recentSong.artist);
         final genre = inferGenre(recentSong);
@@ -1647,6 +1640,16 @@ class RecommendationService {
     final activeNormTitle = activeSong != null ? normalizeTrackKey(activeSong.title) : '';
     final activeArtist = activeSong != null ? primaryArtistKey(activeSong.artist) : '';
 
+    final cleanTitlesPresent = <String>{
+      for (final raw in candidates)
+        if (!raw.isPodcast &&
+            isSingleSong(raw) &&
+            raw.id != activeId &&
+            !_hasVersionMarker(raw.title) &&
+            normalizeTrackKey(raw.title).isNotEmpty)
+          normalizeTrackKey(raw.title),
+    };
+
     final seenIds = <String>{};
     final seenSignatures = <String>{};
     final seenVersionTitles = <String>{};
@@ -1661,6 +1664,13 @@ class RecommendationService {
       final normTitle = normalizeTrackKey(raw.title);
       final artistKey = primaryArtistKey(raw.artist);
       final hasVersionTag = _hasVersionMarker(raw.title);
+
+      // Prefer clean originals whenever both a clean version and a version-tagged upload exist
+      if (hasVersionTag &&
+          normTitle.isNotEmpty &&
+          cleanTitlesPresent.contains(normTitle)) {
+        continue;
+      }
 
       // Prevent revisited/live/remix/slowed/reverb duplicates of the active playing song
       if (activeNormTitle.isNotEmpty &&
@@ -1713,6 +1723,7 @@ class RecommendationService {
     String mood = 'All',
     Song? activeSong,
     DateTime? now,
+    Duration seedFetchTimeout = const Duration(seconds: 5),
   }) async {
     final refNow = now ?? DateTime.now();
     final activeLanguages = (languages != null && languages.isNotEmpty)
@@ -1738,7 +1749,7 @@ class RecommendationService {
       mood: mood,
     );
 
-    // Task 2: Related/radio tracks fetched in parallel across 3-4 distinct taste seeds
+    // Task 2: Related/radio tracks fetched in parallel across 3-4 distinct taste seeds (bounded timeout)
     final relatedListsFuture = seeds.isNotEmpty
         ? Future.wait(
             seeds.map(
@@ -1746,7 +1757,7 @@ class RecommendationService {
                 seed,
                 gl: primaryConfig.gl,
                 hl: primaryConfig.hl,
-              ),
+              ).timeout(seedFetchTimeout, onTimeout: () => const <Song>[]),
             ),
           )
         : Future.value(const <List<Song>>[]);
@@ -1949,17 +1960,59 @@ class RecommendationService {
       }
     }
 
-    final personalizedPool = <Song>[...intersectionCluster];
+    final freshDiscoveries = <Song>[...intersectionCluster];
+    final perSeedTail = <Song>[];
     final maxClusterLen =
         perSeedBuckets.fold<int>(0, (m, l) => l.length > m ? l.length : m);
     for (int i = 0; i < maxClusterLen; i++) {
       for (final bucket in perSeedBuckets) {
         if (i < bucket.length) {
-          personalizedPool.add(bucket[i]);
+          perSeedTail.add(bucket[i]);
         }
       }
     }
-    personalizedPool.addAll(genreBucket);
+    perSeedTail.addAll(genreBucket);
+
+    // Collect ~30% proven favourites / forgotten gems (not played in last 72h, not skipped)
+    final seedIdsSet = seeds.map((s) => s.id).toSet();
+    final provenFavouritesBucket = <Song>[];
+    final seenFavIds = <String>{};
+    for (final fav in [
+      ...tasteProfile.forgottenFavoriteSongs,
+      ...tasteProfile.topSeedSongs,
+    ]) {
+      if (fav.isPodcast || !isSingleSong(fav)) continue;
+      if (activeSong != null && fav.id == activeSong.id) continue;
+      if (tasteProfile.skippedSongIds.contains(fav.id)) continue;
+      if ((tasteProfile.trackAffinities[fav.id] ?? 0.0) < 3.0 &&
+          !tasteProfile.forgottenFavoriteSongs.any((f) => f.id == fav.id)) {
+        continue;
+      }
+      final lastPlay = tasteProfile.lastPlayedAt[fav.id];
+      if (lastPlay != null && refNow.difference(lastPlay) < noveltyThreshold) {
+        continue;
+      }
+      if (seedIdsSet.contains(fav.id) &&
+          !tasteProfile.forgottenFavoriteSongs.any((f) => f.id == fav.id)) {
+        continue;
+      }
+      if (seenFavIds.add(fav.id)) {
+        provenFavouritesBucket.add(fav);
+      }
+    }
+
+    // Balance ~70% fresh discoveries (consensus leading) with ~30% proven favourites/forgotten gems
+    final personalizedPool = <Song>[...freshDiscoveries];
+    int tailIdx = 0;
+    int favIdx = 0;
+    while (tailIdx < perSeedTail.length || favIdx < provenFavouritesBucket.length) {
+      for (int k = 0; k < 2 && tailIdx < perSeedTail.length; k++) {
+        personalizedPool.add(perSeedTail[tailIdx++]);
+      }
+      if (favIdx < provenFavouritesBucket.length) {
+        personalizedPool.add(provenFavouritesBucket[favIdx++]);
+      }
+    }
     personalizedPool.addAll(recentlyPlayedBucket);
     personalizedPool.addAll(skippedBucket);
 
@@ -2534,11 +2587,19 @@ class RecommendationService {
     Set<String> excludeIds = const {},
     Set<String> excludeNormalizedKeys = const {},
     Set<String> skippedIds = const {},
+    Set<String> skippedArtists = const {},
     int minArtistSpacing = 3,
     int limit = 15,
   }) {
     final seedArtist = primaryArtistKey(seedSong.artist);
     final seedNorm = normalizeTrackKey(seedSong.title);
+    final normalizedSkippedArtists = <String>{
+      for (final a in skippedArtists)
+        if (primaryArtistKey(a).isNotEmpty)
+          primaryArtistKey(a)
+        else if (a.trim().isNotEmpty)
+          a.trim().toLowerCase(),
+    };
     final seenIds = <String>{
       seedSong.id,
       ...sessionSeeds.map((s) => s.id),
@@ -2556,6 +2617,8 @@ class RecommendationService {
       if (seedNorm.isNotEmpty) seedNorm,
       for (final s in sessionSeeds)
         if (normalizeTrackKey(s.title).isNotEmpty) normalizeTrackKey(s.title),
+      for (final k in excludeNormalizedKeys)
+        if (k.split('|').first.trim().isNotEmpty) k.split('|').first.trim(),
     };
 
     final sameArtistPool = <Song>[];
@@ -2568,6 +2631,9 @@ class RecommendationService {
 
       final normTitle = normalizeTrackKey(s.title);
       final artistKey = primaryArtistKey(s.artist);
+      if (artistKey.isNotEmpty && normalizedSkippedArtists.contains(artistKey)) {
+        continue;
+      }
       if (seedNorm.isNotEmpty && normTitle == seedNorm) continue;
       if (normTitle.isNotEmpty &&
           _hasVersionMarker(s.title) &&
@@ -2667,7 +2733,8 @@ class RecommendationService {
       // Only relax spacing below minArtistSpacing if fewer than 3 tracks have been found
       // and the pool lacks enough distinct artists to satisfy full spacing.
       if (next == null && mixed.length < 3) {
-        for (int gap = minArtistSpacing - 1; gap >= 1 && next == null; gap--) {
+        final minGap = mixed.isEmpty ? 0 : 1;
+        for (int gap = minArtistSpacing - 1; gap >= minGap && next == null; gap--) {
           next = pickNextFrom(relatedArtistPool, usedIndicesRelated, currentPos, gap) ??
               pickNextFrom(sameArtistPool, usedIndicesSame, currentPos, gap);
         }
@@ -2684,15 +2751,17 @@ class RecommendationService {
     return mixed;
   }
 
-  /// Fetches smart autoplay recommendations using a sliding session context
-  /// (last 3-5 non-skipped tracks weighted toward [seedSong] + long-term liked taste),
-  /// deduplicating against session history & tracks played in the last 24 hours.
+  /// Fetches smart autoplay recommendations using InnerTube's collaborative `RDAMVM`
+  /// radio & `related` graph blended across the current track (~60% weight) and
+  /// non-skipped session anchor (~40% weight), with consensus boosting, spam dedup,
+  /// skipped-artist suppression, and 3-track artist spacing.
   static Future<List<Song>> getAutoplayRecommendations(
     Song seedSong, {
     List<Song> sessionSeeds = const [],
     List<String> recentArtists = const [],
     Set<String> excludeIds = const {},
     Set<String> excludeNormalizedKeys = const {},
+    Set<String> skippedArtists = const {},
     DateTime? now,
     int limit = 15,
   }) async {
@@ -2700,7 +2769,7 @@ class RecommendationService {
     final refNow = now ?? DateTime.now();
     final tasteProfile = getUserTasteProfile(now: refNow);
 
-    // Build sliding session seed window: active seed first, followed by up to 4 prior non-skipped tracks
+    // Build sliding session seed window: active seed first, followed by prior non-skipped tracks
     final orderedSeeds = <Song>[seedSong];
     final seenSeedIds = <String>{seedSong.id};
     final seenSeedArtists = <String>{
@@ -2726,9 +2795,10 @@ class RecommendationService {
       break;
     }
 
-    // Build weighted seed fetch tasks (active track gets weight 1.0, sliding history decays)
+    // Multi-seed vibe blending:
+    // Primary RDAMVM<currentVideoId> (~60%) + secondary RDAMVM<recentNonSkippedVideoId> (~40%)
     final weightedSources = <({Song song, double weight})>[
-      (song: seedSong, weight: 1.0),
+      (song: seedSong, weight: 0.60),
     ];
     final extraDistinctSeeds = <Song>[];
     final fetchedArtists = <String>{
@@ -2740,43 +2810,28 @@ class RecommendationService {
       final ak = primaryArtistKey(cand.artist);
       if (ak.isEmpty || fetchedArtists.add(ak)) {
         extraDistinctSeeds.add(cand);
-        final w = i == 1 ? 0.65 : (i == 2 ? 0.45 : 0.30);
+        final w = extraDistinctSeeds.length == 1
+            ? 0.40
+            : (extraDistinctSeeds.length == 2 ? 0.22 : 0.15);
         weightedSources.add((song: cand, weight: w));
       }
       if (extraDistinctSeeds.length >= 3) break;
     }
     if (longTermLikedAnchor != null) {
-      weightedSources.add((song: longTermLikedAnchor, weight: 0.25));
+      weightedSources.add((song: longTermLikedAnchor, weight: 0.15));
     }
 
     final primaryFetchFuture = () async {
-      final list = <Song>[];
       try {
-        list.addAll(await InnerTubeService.getRelatedSongs(seedSong.id));
-      } catch (_) {}
-      if (list.length < 6) {
-        try {
-          final cleanArtist = InnerTubeService.cleanArtistText(seedSong.artist);
-          final genre = inferGenre(seedSong);
-          final query = (cleanArtist.isNotEmpty &&
-                  cleanArtist.toLowerCase() != 'unknown' &&
-                  cleanArtist.toLowerCase() != 'unknown artist')
-              ? '$cleanArtist ${genre != 'Pop' ? genre : ''} songs'.trim()
-              : '$genre hits songs';
-          final searchRes = await InnerTubeService.search(
-            query,
-            filter: SearchFilter.songs,
-          );
-          list.addAll(searchRes.songs);
-        } catch (_) {}
+        return await InnerTubeService.getRelatedSongs(seedSong.id);
+      } catch (_) {
+        return const <Song>[];
       }
-      return list;
     }();
 
     final secondaryFutures = weightedSources.skip(1).map((entry) async {
       try {
-        final mix = await InnerTubeService.getWatchNextMix(entry.song.id);
-        return mix.songs;
+        return await InnerTubeService.getRadioMix(entry.song.id, limit: 25);
       } catch (_) {
         return const <Song>[];
       }
@@ -2786,9 +2841,33 @@ class RecommendationService {
     final secondaryResults = await Future.wait(secondaryFutures);
     final allBatches = <List<Song>>[primaryResults, ...secondaryResults];
 
-    // Score candidates by weighted seed trajectory + overlap + long-term artist affinity
+    final totalRadioTracks =
+        allBatches.fold<int>(0, (sum, batch) => sum + batch.length);
+    if (totalRadioTracks < 4) {
+      try {
+        final cleanArtist = InnerTubeService.cleanArtistText(seedSong.artist);
+        final genre = inferGenre(seedSong);
+        final query = (cleanArtist.isNotEmpty &&
+                cleanArtist.toLowerCase() != 'unknown' &&
+                cleanArtist.toLowerCase() != 'unknown artist')
+            ? '$cleanArtist ${genre != 'Pop' ? genre : ''} songs'.trim()
+            : '$genre hits songs';
+        final searchRes = await InnerTubeService.search(
+          query,
+          filter: SearchFilter.songs,
+        );
+        if (searchRes.songs.isNotEmpty) {
+          allBatches[0] = [...allBatches[0], ...searchRes.songs];
+        }
+      } catch (_) {}
+    }
+
+    // Score candidates by weighted seed trajectory + multi-seed consensus + taste affinity
     final candidateMap = <String, Song>{};
     final candidateScores = <String, double>{};
+    final seedOverlapIds = <String, Set<int>>{};
+    final seedOverlapSigs = <String, Set<int>>{};
+
     for (int bIdx = 0; bIdx < allBatches.length; bIdx++) {
       final weight = weightedSources[bIdx].weight;
       final batch = allBatches[bIdx];
@@ -2796,21 +2875,37 @@ class RecommendationService {
         final s = batch[pos];
         if (s.isPodcast || !isSingleSong(s)) continue;
         candidateMap.putIfAbsent(s.id, () => s);
+        seedOverlapIds.putIfAbsent(s.id, () => <int>{}).add(bIdx);
+        final sig = _normalizedSongSignature(s);
+        if (sig.isNotEmpty) {
+          seedOverlapSigs.putIfAbsent(sig, () => <int>{}).add(bIdx);
+        }
         final rankBonus = (1.0 - (pos * 0.03)).clamp(0.3, 1.0);
         candidateScores[s.id] =
-            (candidateScores[s.id] ?? 0.0) + (weight * 25.0 * rankBonus);
+            (candidateScores[s.id] ?? 0.0) + (weight * 30.0 * rankBonus);
       }
     }
 
     for (final entry in candidateMap.entries) {
-      final ak = primaryArtistKey(entry.value.artist);
+      final song = entry.value;
+      final sig = _normalizedSongSignature(song);
+      final overlapCount = math.max(
+        seedOverlapIds[entry.key]?.length ?? 0,
+        sig.isNotEmpty ? (seedOverlapSigs[sig]?.length ?? 0) : 0,
+      );
+      if (overlapCount >= 2) {
+        candidateScores[entry.key] =
+            (candidateScores[entry.key] ?? 0.0) + (24.0 * (overlapCount - 1));
+      }
+
+      final ak = primaryArtistKey(song.artist);
       if (ak.isNotEmpty) {
         final artistAff = tasteProfile.artistAffinities[ak] ?? 0.0;
         candidateScores[entry.key] =
-            (candidateScores[entry.key] ?? 0.0) + (artistAff * 1.8).clamp(-15.0, 14.0);
+            (candidateScores[entry.key] ?? 0.0) + (artistAff * 2.2).clamp(-18.0, 16.0);
       }
-      if (_hasVersionMarker(entry.value.title)) {
-        candidateScores[entry.key] = (candidateScores[entry.key] ?? 0.0) - 6.0;
+      if (_hasVersionMarker(song.title)) {
+        candidateScores[entry.key] = (candidateScores[entry.key] ?? 0.0) - 8.0;
       }
     }
 
@@ -2833,6 +2928,7 @@ class RecommendationService {
       excludeIds: {...excludeIds, ...recent24hIds},
       excludeNormalizedKeys: excludeNormalizedKeys,
       skippedIds: tasteProfile.skippedSongIds,
+      skippedArtists: skippedArtists,
       minArtistSpacing: 3,
       limit: limit,
     );
