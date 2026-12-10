@@ -35,8 +35,8 @@ class UpdateService {
   static http.Client get _client => clientOverride ?? _httpClient;
 
   /// Default application version matching pubspec.yaml
-  static const String appVersion = '1.2.4';
-  static const int appBuildNumber = 20;
+  static const String appVersion = '1.2.5';
+  static const int appBuildNumber = 21;
 
   /// Retrieves the running app version from the native platform (or fallback)
   static Future<String> getCurrentVersion() async {
