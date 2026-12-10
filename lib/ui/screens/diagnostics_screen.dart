@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../services/log_service.dart';
+import '../../services/update_service.dart';
 
 class DiagnosticsScreen extends StatefulWidget {
   const DiagnosticsScreen({super.key});
@@ -220,9 +221,41 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
 
+    final isBetaHeader =
+        UpdateService.hasPrereleaseTag(UpdateService.appVersion) ||
+            UpdateService.getBetaUpdatesEnabled();
+
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Diagnostics & Logs', style: TextStyle(fontWeight: FontWeight.bold)),
+        title: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Flexible(
+              child: Text(
+                'Diagnostics & Logs',
+                style: TextStyle(fontWeight: FontWeight.bold),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            if (isBetaHeader) ...[
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: colorScheme.tertiaryContainer,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  'Beta',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: colorScheme.onTertiaryContainer,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
         actions: [
           IconButton(
             icon: const Icon(Icons.share_rounded),

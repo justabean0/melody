@@ -53,7 +53,9 @@ void main() {
       expect(UpdateService.isNewerVersion('1.1.7-debug', '1.1.8-debug'), isTrue);
       expect(UpdateService.isNewerVersion('1.1.7-debug', '1.1.8'), isTrue);
       expect(UpdateService.isNewerVersion('1.1.8-debug', '1.1.7-debug'), isFalse);
-      expect(UpdateService.isNewerVersion('1.1.7-debug', '1.1.7'), isFalse);
+      // Under SemVer 2.0.0, stable release beats pre-release of same core version
+      expect(UpdateService.isNewerVersion('1.1.7-debug', '1.1.7'), isTrue);
+      expect(UpdateService.isNewerVersion('1.1.7', '1.1.7-debug'), isFalse);
     });
 
     test('Compares build numbers when semantic version is identical', () {

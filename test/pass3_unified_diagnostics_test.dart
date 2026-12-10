@@ -182,6 +182,8 @@ void main() {
         120,
         scrollable: find.byType(Scrollable).first,
       );
+      await tester.ensureVisible(verboseSwitch);
+      await tester.pumpAndSettle();
       expect(tester.widget<SwitchListTile>(verboseSwitch).value, isFalse);
 
       await tester.tap(verboseSwitch);
@@ -195,6 +197,8 @@ void main() {
         120,
         scrollable: find.byType(Scrollable).first,
       );
+      await tester.ensureVisible(openLogsTile);
+      await tester.pumpAndSettle();
       await tester.tap(openLogsTile);
       await tester.pumpAndSettle();
 

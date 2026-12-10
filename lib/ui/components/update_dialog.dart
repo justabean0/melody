@@ -87,16 +87,41 @@ class _UpdateDialogState extends State<UpdateDialog> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  'Update Available',
-                  style: theme.textTheme.titleLarge?.copyWith(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 18,
-                    color: colorScheme.onSurface,
-                  ),
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        'Update Available',
+                        style: theme.textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 18,
+                          color: colorScheme.onSurface,
+                        ),
+                      ),
+                    ),
+                    if (info.isPrerelease) ...[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: colorScheme.tertiaryContainer,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          'Beta',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: colorScheme.onTertiaryContainer,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
                 Text(
-                  'v${info.currentVersion} ➔ v${info.latestVersion}',
+                  info.isPrerelease
+                      ? 'v${info.currentVersion} ➔ v${info.latestVersion} (Beta)'
+                      : 'v${info.currentVersion} ➔ v${info.latestVersion}',
                   style: theme.textTheme.labelLarge?.copyWith(
                     fontSize: 13,
                     color: colorScheme.primary,

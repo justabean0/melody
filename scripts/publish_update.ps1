@@ -12,7 +12,8 @@ param(
     [string]$Version,
     [string]$Changelog = "Bug fixes, playback optimizations, anti-bot protection, and performance improvements.",
     [switch]$AutoUpload,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$Prerelease
 )
 
 $ErrorActionPreference = "Stop"
@@ -45,7 +46,7 @@ $buildNum = 1
 $parsedVer = $null
 $parsedBuild = $null
 
-if ($pubspec -match "(?m)^version:\s*([0-9\.]+)\+?([0-9]*)") {
+if ($pubspec -match "(?m)^version:\s*([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\+?([0-9]*)") {
     $currentVer = $matches[1]
     $parsedVer = $currentVer
     if ($matches[2]) {
@@ -59,10 +60,12 @@ if ($pubspec -match "(?m)^version:\s*([0-9\.]+)\+?([0-9]*)") {
     exit 1
 }
 
+$explicitBuildProvided = $false
 if (-not $Version) {
     Write-Host "Current version in pubspec.yaml: $currentVer (build $buildNum)" -ForegroundColor Yellow
     $suggestedVer = $currentVer
-    $verParts = $currentVer.Split('.')
+    $coreVer = ($currentVer -split '-')[0]
+    $verParts = $coreVer.Split('.')
     if ($verParts.Length -eq 3) {
         $patch = [int]$verParts[2] + 1
         $suggestedVer = "$($verParts[0]).$($verParts[1]).$patch"
@@ -70,23 +73,41 @@ if (-not $Version) {
     Write-Host "Press ENTER to use current version '$currentVer', or type a new version tag (e.g. $suggestedVer):" -ForegroundColor Cyan
     $entered = Read-Host "Version"
     if ($entered) {
-        $Version = $entered.Trim().TrimStart('v')
-        if ($Version -ne $currentVer) {
+        $Version = $entered.Trim().TrimStart('v', 'V')
+        if ($Version -match '^(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\+(\d+)$') {
+            $Version = $matches[1]
+            $buildNum = [int]$matches[2]
+            $explicitBuildProvided = $true
+        } elseif ($Version -ne $currentVer) {
             $buildNum++
         }
     } else {
         $Version = $currentVer
     }
 } else {
-    $Version = $Version.Trim().TrimStart('v')
-    if ($Version -ne $currentVer) {
+    $Version = $Version.Trim().TrimStart('v', 'V')
+    if ($Version -match '^(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\+(\d+)$') {
+        $Version = $matches[1]
+        $buildNum = [int]$matches[2]
+        $explicitBuildProvided = $true
+    } elseif ($Version -ne $currentVer) {
         $buildNum++
     }
 }
 
+if ($Version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+    Write-Error "Invalid semantic version '$Version'. Expected format: major.minor.patch[-prerelease] (e.g. 1.2.6 or 1.2.6-beta.1)."
+    exit 1
+}
+
+if ($Version.Contains('-') -and -not $Prerelease) {
+    Write-Error "Version '$Version' contains a pre-release suffix ('-'), but -Prerelease was NOT passed! Re-run with -Prerelease so a beta build cannot accidentally overwrite /releases/latest."
+    exit 1
+}
+
 if ($Version -ne $parsedVer -or $buildNum -ne $parsedBuild) {
     $newVersionString = "version: $Version+$buildNum"
-    $updatedPubspec = $pubspec -replace "(?m)^version:\s*[0-9\.\+]+", $newVersionString
+    $updatedPubspec = $pubspec -replace "(?m)^version:\s*[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9]+)?", $newVersionString
     if ($updatedPubspec -ne $pubspec) {
         [System.IO.File]::WriteAllText($pubspecPath, $updatedPubspec, $Utf8NoBom)
         Write-Host "Updated pubspec.yaml to $Version+$buildNum" -ForegroundColor Green
@@ -281,6 +302,7 @@ Verify-ApkMetadata -ApkFilePath $releaseApkPath -ExpectedPackageName "com.melody
 $manifestObj = [ordered]@{
     version = $Version
     buildNumber = $buildNum
+    prerelease = [bool]$Prerelease
     releaseName = "Melody v${Version}"
     downloadUrl = "https://github.com/justabean0/melody/releases/download/v${Version}/app-release.apk"
     changelog = $Changelog
@@ -356,7 +378,11 @@ Write-Host "Pushed tag v${Version} to GitHub." -ForegroundColor Green
 if ($AutoUpload) {
     Write-Host "`nGitHub CLI detected. Publishing release v${Version}..." -ForegroundColor Cyan
     Write-Host "  Uploading app-release.apk..." -ForegroundColor Cyan
-    & gh release create "v${Version}" "$releaseApkPath" --title "Melody v${Version}" --notes "$Changelog"
+    $ghArgs = @("release", "create", "v${Version}", "$releaseApkPath", "--title", "Melody v${Version}", "--notes", "$Changelog")
+    if ($Prerelease) {
+        $ghArgs += "--prerelease"
+    }
+    & gh @ghArgs
     if ($LASTEXITCODE -ne 0) {
         Write-Error "gh release create failed (exit $LASTEXITCODE)!"
         exit 1
@@ -368,6 +394,9 @@ if ($AutoUpload) {
 
 # Browser release fallback
 $newReleaseUrl = "https://github.com/justabean0/melody/releases/new?tag=v${Version}&title=Melody+v${Version}"
+if ($Prerelease) {
+    $newReleaseUrl += "&prerelease=1"
+}
 Write-Host "`nOpening GitHub release page in your browser..." -ForegroundColor Yellow
 Write-Host "URL: $newReleaseUrl" -ForegroundColor Cyan
 Start-Process $newReleaseUrl

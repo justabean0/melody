@@ -8,7 +8,9 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import '../config/build_flags.dart';
 import 'anti_bot_service.dart';
+import 'database_service.dart';
 import 'innertube_version_manager.dart';
+import 'update_service.dart';
 
 enum LogLevel { info, warning, error, debug }
 
@@ -341,8 +343,11 @@ class LogService {
     final antiBotStatus = AntiBotService.isSafeModeActive
         ? "ACTIVE (${AntiBotService.activeReason ?? 'Cooldown'})"
         : "Inactive";
+    final isBeta = UpdateService.hasPrereleaseTag(UpdateService.appVersion) ||
+        DatabaseService.getBetaUpdatesEnabled();
 
-    return 'Platform: Android/Flutter ($modeStr)\n'
+    return 'App Version: v${UpdateService.appVersion}+${UpdateService.appBuildNumber}${isBeta ? ' [Beta]' : ''}\n'
+        'Platform: Android/Flutter ($modeStr)\n'
         'InnerTube Profile: ${activeProfile.clientName} v${activeProfile.clientVersion}\n'
         'InnerTube Status: ${InnerTubeVersionManager.isOutdatedWarningActive ? "Outdated Warning" : "Healthy"}\n'
         'Anti-Bot Shield: $antiBotStatus\n'

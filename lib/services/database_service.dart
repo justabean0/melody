@@ -193,6 +193,7 @@ class DatabaseService {
   static const String _normalizeVolumeKey = 'melody_normalize_volume';
   static const String _updateSourceKey = 'melody_update_source';
   static const String _autoCheckUpdatesKey = 'melody_auto_check_updates';
+  static const String _betaUpdatesEnabledKey = 'melody_beta_updates_enabled';
   static const String _lastUpdateCheckKey = 'melody_last_update_check';
   static const String _musicLanguagesKey = 'melody_music_languages';
   static const String _hasSelectedLanguagesKey = 'melody_has_selected_languages';
@@ -2176,6 +2177,11 @@ class DatabaseService {
       _prefs?.getBool(_autoCheckUpdatesKey) ?? true;
   static Future<void> setAutoCheckUpdates(bool val) async =>
       await _prefs?.setBool(_autoCheckUpdatesKey, val);
+
+  static bool getBetaUpdatesEnabled() =>
+      _prefs?.getBool(_betaUpdatesEnabledKey) ?? false;
+  static Future<void> setBetaUpdatesEnabled(bool val) async =>
+      await _prefs?.setBool(_betaUpdatesEnabledKey, val);
 
   // --- Playlist Backup & Auto-Backup ---
   static bool getAutoBackupEnabled() =>

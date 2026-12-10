@@ -28,6 +28,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   late bool _skipSilence;
   late String _quality;
   late bool _autoCheckUpdates;
+  late bool _betaUpdatesEnabled;
   late String _updateSource;
   bool _isCheckingUpdate = false;
   String _currentVersion = '1.0.0';
@@ -43,6 +44,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     _skipSilence = DatabaseService.getSkipSilence();
     _quality = DatabaseService.getAudioQuality();
     _autoCheckUpdates = DatabaseService.getAutoCheckUpdates();
+    _betaUpdatesEnabled = UpdateService.getBetaUpdatesEnabled();
     _updateSource = DatabaseService.getUpdateSource();
     _autoBackupEnabled = DatabaseService.getAutoBackupEnabled();
     _verboseDiagnostics = DatabaseService.getVerboseDiagnostics();
@@ -102,6 +104,27 @@ class _SettingsScreenState extends State<SettingsScreen>
         ),
       );
     }
+  }
+
+  bool get _showBetaBadge =>
+      UpdateService.hasPrereleaseTag(_currentVersion) || _betaUpdatesEnabled;
+
+  Widget _buildBetaBadge(ColorScheme colorScheme) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      decoration: BoxDecoration(
+        color: colorScheme.tertiaryContainer,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        'Beta',
+        style: TextStyle(
+          fontSize: 11,
+          fontWeight: FontWeight.w700,
+          color: colorScheme.onTertiaryContainer,
+        ),
+      ),
+    );
   }
 
   static const String _defaultUpdateSource =
@@ -809,9 +832,17 @@ class _SettingsScreenState extends State<SettingsScreen>
                     color: colorScheme.onSurfaceVariant,
                   ),
                   title: const Text('Check for Updates'),
-                  subtitle: Text(
-                    'Installed version: v$_currentVersion',
-                    style: TextStyle(color: colorScheme.onSurfaceVariant),
+                  subtitle: Wrap(
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: [
+                      Text(
+                        'Installed version: v$_currentVersion',
+                        style: TextStyle(color: colorScheme.onSurfaceVariant),
+                      ),
+                      if (_showBetaBadge) _buildBetaBadge(colorScheme),
+                    ],
                   ),
                   trailing: _isCheckingUpdate
                       ? const SizedBox(
@@ -843,6 +874,27 @@ class _SettingsScreenState extends State<SettingsScreen>
                   onChanged: (val) {
                     setState(() => _autoCheckUpdates = val);
                     DatabaseService.setAutoCheckUpdates(val);
+                  },
+                ),
+                SwitchListTile(
+                  key: const Key('settings_beta_updates_switch'),
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 2,
+                  ),
+                  secondary: Icon(
+                    Icons.science_outlined,
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                  title: const Text('Receive Beta Updates'),
+                  subtitle: Text(
+                    'Get early pre-release builds. Turning this off waits for the next stable release.',
+                    style: TextStyle(color: colorScheme.onSurfaceVariant),
+                  ),
+                  value: _betaUpdatesEnabled,
+                  onChanged: (val) async {
+                    setState(() => _betaUpdatesEnabled = val);
+                    await UpdateService.setBetaUpdatesEnabled(val);
                   },
                 ),
                 ListTile(
@@ -1058,11 +1110,19 @@ class _SettingsScreenState extends State<SettingsScreen>
                               ),
                             ),
                             const SizedBox(height: 2),
-                            Text(
-                              'v$_currentVersion • Pure Audio Freedom',
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: colorScheme.onSurfaceVariant,
-                              ),
+                            Wrap(
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              spacing: 8,
+                              runSpacing: 4,
+                              children: [
+                                Text(
+                                  'v$_currentVersion • Pure Audio Freedom',
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                                if (_showBetaBadge) _buildBetaBadge(colorScheme),
+                              ],
                             ),
                           ],
                         ),
