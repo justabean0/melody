@@ -29,6 +29,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   late DownloadService _downloadService;
   PageController? _artworkPageController;
   bool _isProgrammaticPageSync = false;
+  int _programmaticSyncSeq = 0;
   int _lastSyncedQueueIndex = -1;
   List<String> _lastSyncedQueueIds = const [];
   String? _activeSongId;
@@ -741,8 +742,9 @@ class _PlayerScreenState extends State<PlayerScreen>
         if (targetIndex != _lastSyncedQueueIndex || queueChanged || needsAttachSync) {
           _lastSyncedQueueIndex = targetIndex;
           _lastSyncedQueueIds = currentIds;
+          final syncSeq = ++_programmaticSyncSeq;
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (!mounted) return;
+            if (!mounted || syncSeq != _programmaticSyncSeq) return;
             final controller = _artworkPageController;
             if (controller == null || !controller.hasClients) return;
             final currentPage = controller.page?.round();
@@ -760,7 +762,9 @@ class _PlayerScreenState extends State<PlayerScreen>
                     curve: Curves.easeOutCubic,
                   )
                   .whenComplete(() {
-                _isProgrammaticPageSync = false;
+                if (syncSeq == _programmaticSyncSeq) {
+                  _isProgrammaticPageSync = false;
+                }
               });
             } else {
               controller.jumpToPage(targetIndex);
@@ -1201,12 +1205,16 @@ class _PlayerSeekBarSection extends StatefulWidget {
 
 class _PlayerSeekBarSectionState extends State<_PlayerSeekBarSection> {
   double _dragValue = -1.0;
+  double? _pendingSeekValue;
+  int _seekSeq = 0;
 
   @override
   void didUpdateWidget(covariant _PlayerSeekBarSection oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.song.id != widget.song.id) {
       _dragValue = -1.0;
+      _pendingSeekValue = null;
+      _seekSeq++;
     }
   }
 
@@ -1228,8 +1236,9 @@ class _PlayerSeekBarSectionState extends State<_PlayerSeekBarSection> {
 
         return PlaybackPositionBuilder(
           builder: (ctx, position, bufferedPosition) {
-            final currentPos = _dragValue >= 0.0
-                ? _dragValue.clamp(0.0, maxDuration)
+            final overridePos = _dragValue >= 0.0 ? _dragValue : _pendingSeekValue;
+            final currentPos = overridePos != null
+                ? overridePos.clamp(0.0, maxDuration)
                 : (state.isLoading
                     ? 0.0
                     : position.inMilliseconds
@@ -1259,14 +1268,24 @@ class _PlayerSeekBarSectionState extends State<_PlayerSeekBarSection> {
                     onChanged: (val) {
                       setState(() {
                         _dragValue = val;
+                        _pendingSeekValue = null;
                       });
                     },
                     onChangeEnd: (val) {
-                      ctx.read<PlaybackProvider>().seek(
-                            Duration(milliseconds: val.toInt()),
-                          );
+                      final seq = ++_seekSeq;
                       setState(() {
+                        _pendingSeekValue = val;
                         _dragValue = -1.0;
+                      });
+                      ctx
+                          .read<PlaybackProvider>()
+                          .seek(Duration(milliseconds: val.toInt()))
+                          .whenComplete(() {
+                        if (mounted && seq == _seekSeq && _pendingSeekValue != null) {
+                          setState(() {
+                            _pendingSeekValue = null;
+                          });
+                        }
                       });
                     },
                   ),
@@ -1278,8 +1297,8 @@ class _PlayerSeekBarSectionState extends State<_PlayerSeekBarSection> {
                     children: [
                       Text(
                         widget.formatDuration(
-                          _dragValue >= 0.0
-                              ? Duration(milliseconds: _dragValue.toInt())
+                          overridePos != null
+                              ? Duration(milliseconds: overridePos.toInt())
                               : (state.isLoading ? Duration.zero : position),
                         ),
                         style: timeStyle,

@@ -109,12 +109,14 @@ class DownloadService extends ChangeNotifier {
   int _bulkTotalCount = 0;
   int _bulkFailedCount = 0;
   String? _bulkLabel;
+  int _completedTransitionEpoch = 0;
 
   bool get isBulkDownloading => _isBulkDownloading;
   int get bulkCompletedCount => _bulkCompletedCount;
   int get bulkTotalCount => _bulkTotalCount;
   int get bulkFailedCount => _bulkFailedCount;
   String? get bulkLabel => _bulkLabel;
+  int get completedTransitionEpoch => _completedTransitionEpoch;
 
   LocalAudioService get _localAudio => _localAudioOverride ?? LocalAudioService();
 
@@ -161,6 +163,7 @@ class DownloadService extends ChangeNotifier {
       );
     }
     _localAudio.indexPersistedDownloads(saved);
+    _completedTransitionEpoch++;
     notifyListeners();
   }
 
@@ -187,6 +190,8 @@ class DownloadService extends ChangeNotifier {
     }
 
     final reconciled = <String, Map<String, dynamic>>{};
+    final orphanedThumbPaths = <String>[];
+    final retainedThumbPaths = <String>{};
     bool changed = false;
 
     for (final entry in persisted.entries) {
@@ -214,6 +219,7 @@ class DownloadService extends ChangeNotifier {
         final localThumb = record['localThumbnailPath']?.toString();
         if (localThumb != null && localThumb.isNotEmpty) {
           _songToLocalThumbnailPath[songId] = localThumb;
+          retainedThumbPaths.add(localThumb);
         }
         _states[songId] = TrackDownloadState(
           status: DownloadStatus.downloaded,
@@ -225,7 +231,11 @@ class DownloadService extends ChangeNotifier {
         // Track was deleted externally from Music/Melody/
         _songToContentUri.remove(songId);
         _songToDisplayName.remove(songId);
-        _songToLocalThumbnailPath.remove(songId);
+        final orphanedThumb = _songToLocalThumbnailPath.remove(songId) ??
+            record['localThumbnailPath']?.toString();
+        if (orphanedThumb != null && orphanedThumb.isNotEmpty) {
+          orphanedThumbPaths.add(orphanedThumb);
+        }
         if (_states[songId]?.status == DownloadStatus.downloaded) {
           _states.remove(songId);
         }
@@ -236,7 +246,17 @@ class DownloadService extends ChangeNotifier {
     if (changed) {
       await DatabaseService.replaceDownloadedTrackRecords(reconciled);
       _localAudio.indexPersistedDownloads(reconciled);
+      for (final thumbPath in orphanedThumbPaths) {
+        if (retainedThumbPaths.contains(thumbPath)) continue;
+        try {
+          final f = File(thumbPath);
+          if (await f.exists()) {
+            await f.delete();
+          }
+        } catch (_) {}
+      }
       unawaited(DatabaseService.repairBadMetadataHistory());
+      _completedTransitionEpoch++;
       notifyListeners();
     } else {
       _localAudio.indexPersistedDownloads(reconciled);
@@ -273,7 +293,8 @@ class DownloadService extends ChangeNotifier {
       return matchThumb;
     }
     final persisted =
-        DatabaseService.getDownloadedTracks()[song.id]?['localThumbnailPath']?.toString();
+        DatabaseService.getDownloadedTrackRecord(song.id)?['localThumbnailPath']
+            ?.toString();
     if (persisted != null && persisted.isNotEmpty) {
       return persisted;
     }
@@ -287,8 +308,7 @@ class DownloadService extends ChangeNotifier {
       return fast;
     }
 
-    final persisted = DatabaseService.getDownloadedTracks();
-    final record = persisted[song.id];
+    final record = DatabaseService.getDownloadedTrackRecord(song.id);
     final uri = record?['contentUri']?.toString();
     if (uri != null && uri.isNotEmpty) {
       return uri;
@@ -315,7 +335,7 @@ class DownloadService extends ChangeNotifier {
     final existing = _states[songId];
     if (existing != null) return existing;
 
-    final persisted = DatabaseService.getDownloadedTracks()[songId];
+    final persisted = DatabaseService.getDownloadedTrackRecord(songId);
     final uri = persisted?['contentUri']?.toString();
     if (uri != null && uri.isNotEmpty) {
       return TrackDownloadState(
@@ -661,13 +681,17 @@ class DownloadService extends ChangeNotifier {
     notifyListeners();
 
     try {
+      var lastNotifiedProgress = 0.0;
       final savedPath = await activeDownloader(song, (progress) {
         final clamped = progress.clamp(0.0, 1.0);
         _states[song.id] = TrackDownloadState(
           status: DownloadStatus.downloading,
           progress: clamped,
         );
-        notifyListeners();
+        if ((clamped - lastNotifiedProgress).abs() >= 0.02 || clamped >= 0.95) {
+          lastNotifiedProgress = clamped;
+          notifyListeners();
+        }
       });
 
       if (savedPath != null && savedPath.isNotEmpty) {
@@ -678,6 +702,7 @@ class DownloadService extends ChangeNotifier {
         );
         _states[song.id] = done;
         _songToContentUri[song.id] = savedPath;
+        _completedTransitionEpoch++;
         notifyListeners();
         return done;
       }
@@ -824,6 +849,7 @@ class DownloadService extends ChangeNotifier {
         removedUri != null ||
         persistedRecord != null ||
         resolvedUri != null) {
+      _completedTransitionEpoch++;
       notifyListeners();
     }
     if (resolvedUri != null && resolvedUri.isNotEmpty) {

@@ -21,10 +21,13 @@ import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.media.app.NotificationCompat.MediaStyle
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
+import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.concurrent.thread
 
 class MediaNotificationService : Service() {
     companion object {
@@ -58,6 +61,7 @@ class MediaNotificationService : Service() {
     }
 
     private val artworkGeneration = AtomicLong(0L)
+    private val artworkExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var currentTrackId: String? = null
     private var currentTitle: String = "Melody"
@@ -137,6 +141,7 @@ class MediaNotificationService : Service() {
 
     override fun onDestroy() {
         artworkGeneration.incrementAndGet()
+        artworkExecutor.shutdownNow()
         cancelIdleTeardown()
         if (activeInstance == this) {
             activeInstance = null
@@ -225,6 +230,7 @@ class MediaNotificationService : Service() {
 
     private fun stopPlaybackService() {
         artworkGeneration.incrementAndGet()
+        artworkExecutor.shutdownNow()
         cancelIdleTeardown()
         currentTrackId = null
         currentThumbnailUrl = null
@@ -443,23 +449,58 @@ class MediaNotificationService : Service() {
         return uriStr != null && uriStr.contains("/audio/albumart/", ignoreCase = true)
     }
 
+    private fun readBoundedStreamBytes(
+        input: InputStream,
+        maxBytes: Int = 4 * 1024 * 1024
+    ): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val read = input.read(buf)
+            if (read <= 0) break
+            total += read
+            if (total > maxBytes) return null
+            out.write(buf, 0, read)
+        }
+        return if (out.size() > 0) out.toByteArray() else null
+    }
+
+    private fun decodeSampledBitmap(bytes: ByteArray, maxSizePx: Int = 512): Bitmap? {
+        if (bytes.isEmpty()) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sampleSize = 1
+        while (bounds.outWidth / sampleSize > maxSizePx || bounds.outHeight / sampleSize > maxSizePx) {
+            sampleSize *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }
+
     private fun decodeArtworkFromUri(uriStr: String): Bitmap? {
         return try {
-            if (uriStr.startsWith("content://") || uriStr.startsWith("file://")) {
+            val bytes: ByteArray? = if (uriStr.startsWith("content://") || uriStr.startsWith("file://")) {
                 contentResolver.openInputStream(android.net.Uri.parse(uriStr))?.use { input ->
-                    BitmapFactory.decodeStream(input)
+                    readBoundedStreamBytes(input)
                 }
             } else {
                 val url = URL(uriStr)
                 val connection = url.openConnection()
-                connection.connectTimeout = 3000
-                connection.readTimeout = 3000
-                connection.doInput = true
-                connection.connect()
-                connection.getInputStream().use { input ->
-                    BitmapFactory.decodeStream(input)
+                try {
+                    connection.connectTimeout = 3000
+                    connection.readTimeout = 3000
+                    connection.doInput = true
+                    connection.connect()
+                    connection.getInputStream().use { input ->
+                        readBoundedStreamBytes(input)
+                    }
+                } finally {
+                    (connection as? HttpURLConnection)?.disconnect()
                 }
             }
+            if (bytes != null) decodeSampledBitmap(bytes) else null
         } catch (_: Exception) {
             null
         }
@@ -472,8 +513,8 @@ class MediaNotificationService : Service() {
         localThumbnailPath: String?,
         localUri: String?
     ) {
-        thread {
-            if (generation != artworkGeneration.get()) return@thread
+        artworkExecutor.execute {
+            if (generation != artworkGeneration.get()) return@execute
 
             var bitmap: Bitmap? = null
             var resolvedArtUri: String? = null
@@ -482,8 +523,9 @@ class MediaNotificationService : Service() {
             if (!localThumbnailPath.isNullOrEmpty()) {
                 try {
                     val file = File(localThumbnailPath)
-                    if (file.exists() && file.length() > 0L) {
-                        bitmap = BitmapFactory.decodeFile(file.absolutePath)
+                    val len = file.length()
+                    if (file.exists() && len > 0L && len <= 4L * 1024L * 1024L) {
+                        bitmap = decodeSampledBitmap(file.readBytes())
                         if (bitmap != null) {
                             resolvedArtUri = android.net.Uri.fromFile(file).toString()
                         }
@@ -491,14 +533,14 @@ class MediaNotificationService : Service() {
                 } catch (_: Exception) {}
             }
 
-            if (generation != artworkGeneration.get()) return@thread
+            if (generation != artworkGeneration.get()) return@execute
 
             // 2. If urlStr is Android's shared albumart/<album_id> and we have a localUri, prefer per-file embedded art first
             if (bitmap == null && isSharedAlbumArtUri(urlStr) && !localUri.isNullOrEmpty()) {
                 bitmap = LocalAudioHandler.extractEmbeddedArtwork(this, localUri)
             }
 
-            if (generation != artworkGeneration.get()) return@thread
+            if (generation != artworkGeneration.get()) return@execute
 
             // 3. Try explicit thumbnail URL (http(s) / file / content)
             if (bitmap == null && !urlStr.isNullOrEmpty() && !isSharedAlbumArtUri(urlStr)) {
@@ -508,14 +550,14 @@ class MediaNotificationService : Service() {
                 }
             }
 
-            if (generation != artworkGeneration.get()) return@thread
+            if (generation != artworkGeneration.get()) return@execute
 
             // 4. Fallback to per-file embedded artwork when offline or when remote thumbnail failed/absent
             if (bitmap == null && !localUri.isNullOrEmpty()) {
                 bitmap = LocalAudioHandler.extractEmbeddedArtwork(this, localUri)
             }
 
-            if (generation != artworkGeneration.get()) return@thread
+            if (generation != artworkGeneration.get()) return@execute
 
             // 5. Last resort for non-Melody tracks with explicit albumart URI when no embedded/remote art existed
             if (bitmap == null && isSharedAlbumArtUri(urlStr)) {

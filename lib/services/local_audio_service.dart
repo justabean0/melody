@@ -219,6 +219,7 @@ class LocalAudioService extends ChangeNotifier {
 
   bool _isScanning = false;
   bool get isScanning => _isScanning;
+  Future<List<LocalAudioTrack>>? _inFlightFullScan;
 
   @visibleForTesting
   Future<bool> Function(String uri)? uriReadabilityOverride;
@@ -788,9 +789,28 @@ class LocalAudioService extends ChangeNotifier {
     }
   }
 
-  Future<List<LocalAudioTrack>> scanLocalAudio({bool melodyOnly = false}) async {
-    _isScanning = !melodyOnly;
-    if (!melodyOnly) notifyListeners();
+  Future<List<LocalAudioTrack>> scanLocalAudio({bool melodyOnly = false}) {
+    if (!melodyOnly) {
+      final existing = _inFlightFullScan;
+      if (existing != null) return existing;
+      final future = _performScanLocalAudio(melodyOnly: false);
+      _inFlightFullScan = future;
+      return future.whenComplete(() {
+        if (identical(_inFlightFullScan, future)) {
+          _inFlightFullScan = null;
+        }
+      });
+    }
+    return _performScanLocalAudio(melodyOnly: true);
+  }
+
+  Future<List<LocalAudioTrack>> _performScanLocalAudio({
+    required bool melodyOnly,
+  }) async {
+    if (!melodyOnly) {
+      _isScanning = true;
+      notifyListeners();
+    }
     try {
       final rawList = await _channel.invokeMethod<List<dynamic>>(
         'scanLocalAudio',

@@ -266,20 +266,25 @@ class _LibraryScreenState extends State<LibraryScreen>
         : colorScheme.primaryContainer.withValues(alpha: 0.55);
     final downloadService = widget.downloadService ?? DownloadService();
 
-    return ListenableBuilder(
-      listenable: downloadService,
-      builder: (context, _) => ListView(
-        padding: EdgeInsets.fromLTRB(16, 14, 16, bottomPadding),
-        children: [
-          if (downloadService.isBulkDownloading &&
-              downloadService.bulkLabel != null)
-            Padding(
+    return ListView(
+      padding: EdgeInsets.fromLTRB(16, 14, 16, bottomPadding),
+      children: [
+        ListenableBuilder(
+          listenable: downloadService,
+          builder: (_, __) {
+            if (!downloadService.isBulkDownloading ||
+                downloadService.bulkLabel == null) {
+              return const SizedBox.shrink();
+            }
+            return Padding(
               padding: const EdgeInsets.only(bottom: 10),
               child: PlaylistDownloadBanner(
                 downloadService: downloadService,
                 label: downloadService.bulkLabel!,
               ),
-            ),
+            );
+          },
+        ),
           // Balanced action row directly under tab bar
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -745,8 +750,7 @@ class _LibraryScreenState extends State<LibraryScreen>
               ),
             );
           }),
-        ],
-      ),
+      ],
     );
   }
 
@@ -977,6 +981,7 @@ class _LocalMusicTabState extends State<_LocalMusicTab>
   late DownloadService _downloadService;
   _LocalAudioFilter _filter = _LocalAudioFilter.all;
   bool _initialized = false;
+  int _lastCompletedDownloadEpoch = 0;
 
   @override
   void initState() {
@@ -984,6 +989,7 @@ class _LocalMusicTabState extends State<_LocalMusicTab>
     WidgetsBinding.instance.addObserver(this);
     _localAudio = widget.localAudioService ?? LocalAudioService();
     _downloadService = widget.downloadService ?? DownloadService();
+    _lastCompletedDownloadEpoch = _downloadService.completedTransitionEpoch;
     _downloadService.addListener(_onDownloadServiceUpdated);
     _initialized = _localAudio.hasPermission || _localAudio.tracks.isNotEmpty;
     unawaited(_syncPermissionAndScan());
@@ -998,6 +1004,7 @@ class _LocalMusicTabState extends State<_LocalMusicTab>
     if (widget.downloadService != oldWidget.downloadService) {
       _downloadService.removeListener(_onDownloadServiceUpdated);
       _downloadService = widget.downloadService ?? DownloadService();
+      _lastCompletedDownloadEpoch = _downloadService.completedTransitionEpoch;
       _downloadService.addListener(_onDownloadServiceUpdated);
     }
   }
@@ -1018,6 +1025,9 @@ class _LocalMusicTabState extends State<_LocalMusicTab>
 
   void _onDownloadServiceUpdated() {
     if (!mounted) return;
+    final currentEpoch = _downloadService.completedTransitionEpoch;
+    if (currentEpoch == _lastCompletedDownloadEpoch) return;
+    _lastCompletedDownloadEpoch = currentEpoch;
     if (_localAudio.hasPermission) {
       unawaited(_localAudio.scanLocalAudio());
     }

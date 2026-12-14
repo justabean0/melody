@@ -327,7 +327,7 @@ class AudioCacheService {
         return;
       }
 
-      final parsedUri = Uri.tryParse(Uri.decodeComponent(rawRemoteUrl));
+      final parsedUri = Uri.tryParse(rawRemoteUrl);
       if (parsedUri == null || (!parsedUri.isScheme('http') && !parsedUri.isScheme('https'))) {
         response.statusCode = HttpStatus.badRequest;
         await response.close();
@@ -583,7 +583,8 @@ class AudioCacheService {
           headersSent = true;
           var skipped = 0;
           var sent = 0;
-          await for (final chunk in remoteRes.stream) {
+          await for (final chunk
+          in remoteRes.stream.timeout(const Duration(seconds: 12))) {
             if (skipped + chunk.length <= reqStart) {
               skipped += chunk.length;
               continue;
@@ -665,7 +666,8 @@ class AudioCacheService {
 
       headersSent = true;
       var currentOffset = reqStart;
-      await for (final chunk in remoteRes.stream) {
+      await for (final chunk
+          in remoteRes.stream.timeout(const Duration(seconds: 12))) {
         if (effectiveEnd != null && currentOffset > effectiveEnd) break;
         if (effectiveEnd != null && currentOffset + chunk.length - 1 > effectiveEnd) {
           final needed = effectiveEnd - currentOffset + 1;
@@ -749,7 +751,8 @@ class AudioCacheService {
                 }
               }
 
-              await for (final data in chunkRes.stream) {
+              await for (final data
+                  in chunkRes.stream.timeout(const Duration(seconds: 12))) {
                 if (activeEndOffset != null && currentOffset > activeEndOffset) {
                   break;
                 }

@@ -2483,23 +2483,66 @@ class DatabaseService {
   }
 
   // --- Persistent Offline Downloads Index ---
-  static Map<String, Map<String, dynamic>> getDownloadedTracks() {
+  static String? _downloadedTracksCacheRaw;
+  static Map<String, Map<String, dynamic>> _downloadedTracksCache = const {};
+
+  static Map<String, Map<String, dynamic>> _decodedDownloadedTracks() {
     final raw = _prefs?.getString(_downloadedTracksKey);
-    if (raw == null || raw.isEmpty) return {};
+    if (raw == null || raw.isEmpty) {
+      _downloadedTracksCacheRaw = raw;
+      _downloadedTracksCache = const {};
+      return _downloadedTracksCache;
+    }
+    if (raw == _downloadedTracksCacheRaw) {
+      return _downloadedTracksCache;
+    }
     try {
       final decoded = jsonDecode(raw);
       if (decoded is Map) {
         final result = <String, Map<String, dynamic>>{};
         for (final entry in decoded.entries) {
           if (entry.value is Map) {
-            result[entry.key.toString()] =
-                Map<String, dynamic>.from(entry.value as Map);
+            result[entry.key.toString()] = Map<String, dynamic>.unmodifiable(
+              Map<String, dynamic>.from(entry.value as Map),
+            );
           }
         }
-        return result;
+        _downloadedTracksCacheRaw = raw;
+        _downloadedTracksCache = Map<String, Map<String, dynamic>>.unmodifiable(result);
+        return _downloadedTracksCache;
       }
     } catch (_) {}
-    return {};
+    _downloadedTracksCacheRaw = null;
+    _downloadedTracksCache = const {};
+    return _downloadedTracksCache;
+  }
+
+  /// O(1) read-only lookup for a single persisted download record without full JSON decoding.
+  static Map<String, dynamic>? getDownloadedTrackRecord(String songId) {
+    return _decodedDownloadedTracks()[songId];
+  }
+
+  static Map<String, Map<String, dynamic>> getDownloadedTracks() {
+    final cached = _decodedDownloadedTracks();
+    if (cached.isEmpty) return {};
+    return {
+      for (final entry in cached.entries)
+        entry.key: Map<String, dynamic>.from(entry.value),
+    };
+  }
+
+  static Future<void> _writeDownloadedTracksMap(
+    Map<String, Map<String, dynamic>> map,
+  ) async {
+    final encoded = jsonEncode(map);
+    _downloadedTracksCacheRaw = encoded;
+    _downloadedTracksCache = Map<String, Map<String, dynamic>>.unmodifiable({
+      for (final entry in map.entries)
+        entry.key: Map<String, dynamic>.unmodifiable(
+          Map<String, dynamic>.from(entry.value),
+        ),
+    });
+    await _prefs?.setString(_downloadedTracksKey, encoded);
   }
 
   static Future<void> saveDownloadedTrackRecord({
@@ -2536,19 +2579,19 @@ class DatabaseService {
       if (filePath != null && filePath.isNotEmpty) 'filePath': filePath,
       'savedAtMs': DateTime.now().millisecondsSinceEpoch,
     };
-    await _prefs?.setString(_downloadedTracksKey, jsonEncode(map));
+    await _writeDownloadedTracksMap(map);
   }
 
   static Future<void> removeDownloadedTrackRecord(String songId) async {
     final map = getDownloadedTracks();
     if (map.remove(songId) != null) {
-      await _prefs?.setString(_downloadedTracksKey, jsonEncode(map));
+      await _writeDownloadedTracksMap(map);
     }
   }
 
   static Future<void> replaceDownloadedTrackRecords(
     Map<String, Map<String, dynamic>> records,
   ) async {
-    await _prefs?.setString(_downloadedTracksKey, jsonEncode(records));
+    await _writeDownloadedTracksMap(records);
   }
 }

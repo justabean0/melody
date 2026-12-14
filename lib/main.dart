@@ -217,40 +217,42 @@ class _MainScaffoldState extends State<MainScaffold> {
   @override
   Widget build(BuildContext context) {
     final isKeyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
+    final hasOverlaySync =
+        context.findAncestorStateOfType<_SystemUiOverlaySyncState>() != null;
 
-    return _SystemUiOverlaySync(
-      child: PopScope(
-        canPop: _currentIndex == 0,
-        onPopInvokedWithResult: (didPop, _) {
-          if (!didPop && _currentIndex != 0) {
-            _onSelectTab(0);
-          }
-        },
-        child: Scaffold(
-          extendBody: true,
-          body: Stack(
-            children: [
-              RepaintBoundary(
-                child: IndexedStack(
-                  index: _currentIndex,
-                  children: _screens,
-                ),
+    final content = PopScope(
+      canPop: _currentIndex == 0,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _currentIndex != 0) {
+          _onSelectTab(0);
+        }
+      },
+      child: Scaffold(
+        extendBody: true,
+        body: Stack(
+          children: [
+            RepaintBoundary(
+              child: IndexedStack(
+                index: _currentIndex,
+                children: _screens,
               ),
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                child: _FloatingBottomDock(
-                  selectedIndex: _currentIndex,
-                  onSelectTab: _onSelectTab,
-                  showNavBar: !isKeyboardOpen,
-                ),
+            ),
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: _FloatingBottomDock(
+                selectedIndex: _currentIndex,
+                onSelectTab: _onSelectTab,
+                showNavBar: !isKeyboardOpen,
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
+
+    return hasOverlaySync ? content : _SystemUiOverlaySync(child: content);
   }
 }
 

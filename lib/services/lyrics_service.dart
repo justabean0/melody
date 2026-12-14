@@ -24,7 +24,7 @@ class LyricsService {
           'duration': durationSeconds.toString(),
       });
 
-      final response = await _client.get(uri);
+      final response = await _client.get(uri).timeout(const Duration(seconds: 6));
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body) as Map<String, dynamic>;
         final synced = data['syncedLyrics'] as String?;
@@ -50,7 +50,8 @@ class LyricsService {
         'artist_name': cleanArtist,
       });
 
-      final searchResponse = await _client.get(searchUri);
+      final searchResponse =
+          await _client.get(searchUri).timeout(const Duration(seconds: 6));
       if (searchResponse.statusCode == 200) {
         final list = jsonDecode(searchResponse.body) as List<dynamic>?;
         if (list != null && list.isNotEmpty) {

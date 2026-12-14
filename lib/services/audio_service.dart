@@ -65,7 +65,6 @@ class MelodyAudioService {
   int _currentTrackListenedMs = 0;
   bool _recorded50PctForCurrentTrack = false;
   bool _recorded80PctForCurrentTrack = false;
-  bool _suppressAutoplayScheduleOnce = false;
   static const int _targetAutoplayAheadCount = 5;
   bool _autoplayClearedByUser = false;
   bool _isDisposed = false;
@@ -978,7 +977,10 @@ class MelodyAudioService {
     unawaited(_recoverStreamAtPosition(_position));
   }
 
-  Future<void> _playCurrent({int? token}) async {
+  Future<void> _playCurrent({
+    int? token,
+    bool suppressAutoplayPrefetch = false,
+  }) async {
     _captureListeningProgress(_player.position, maxDeltaMs: 5000);
     _flushListeningTime(resetRemainder: true);
     _lastTrackedPosition = Duration.zero;
@@ -1089,7 +1091,9 @@ class MelodyAudioService {
             if (!started) return;
 
             _triggerNextTrackPrefetch();
-            _scheduleAutoplayPrefetchIfNeeded(_currentSong!, opToken);
+            if (!suppressAutoplayPrefetch) {
+              _scheduleAutoplayPrefetchIfNeeded(_currentSong!, opToken);
+            }
             _updateNotification();
             playedLocally = true;
           } catch (localErr) {
@@ -1237,7 +1241,9 @@ class MelodyAudioService {
         // 4. NEXT-TRACK PRE-FETCHING & BACKGROUND AUTOPLAY:
         // Pre-resolve next track stream & pre-fetch upcoming similar autoplay tracks before track ends
         _triggerNextTrackPrefetch();
-        _scheduleAutoplayPrefetchIfNeeded(_currentSong!, opToken);
+        if (!suppressAutoplayPrefetch) {
+          _scheduleAutoplayPrefetchIfNeeded(_currentSong!, opToken);
+        }
         _updateNotification();
       }
     } catch (e) {
@@ -1318,10 +1324,6 @@ class MelodyAudioService {
   }
 
   void _scheduleAutoplayPrefetchIfNeeded(Song seed, int opToken) {
-    if (_suppressAutoplayScheduleOnce) {
-      _suppressAutoplayScheduleOnce = false;
-      return;
-    }
     if (_isDisposed || _isPausedByUser || seed.isPodcast || _autoplayClearedByUser) {
       return;
     }
@@ -1811,9 +1813,7 @@ class MelodyAudioService {
 
     if (hasNext) {
       _currentIndex++;
-      _suppressAutoplayScheduleOnce = true;
-      await _playCurrent();
-      _suppressAutoplayScheduleOnce = false;
+      await _playCurrent(suppressAutoplayPrefetch: true);
       final opToken = _playOperationToken;
       if (!_isDisposed && !_isPausedByUser) {
         final appended = await _prefetchAutoplayRecommendations(
@@ -1849,9 +1849,7 @@ class MelodyAudioService {
     }
     if (hasNext) {
       _currentIndex++;
-      _suppressAutoplayScheduleOnce = true;
-      await _playCurrent();
-      _suppressAutoplayScheduleOnce = false;
+      await _playCurrent(suppressAutoplayPrefetch: true);
       _triggerNextTrackPrefetch();
     } else {
       unawaited(_saveCurrentSession());
@@ -1950,6 +1948,14 @@ class MelodyAudioService {
 
     try {
       if (!_needsStreamRecovery && _player.processingState != ProcessingState.idle) {
+        if (_player.processingState == ProcessingState.completed) {
+          _hasHandledCompletion = false;
+          _lastTrackedPosition = Duration.zero;
+          _position = Duration.zero;
+          _emitPositionChange(Duration.zero);
+          await _player.seek(Duration.zero);
+          if (opToken != _playOperationToken || _isPausedByUser) return;
+        }
         try {
           final session = await AudioSession.instance;
           await session.setActive(true);
@@ -2306,9 +2312,18 @@ class MelodyAudioService {
         _currentIndex = 0;
         _playCurrent();
       } else {
-        _player.stop();
+        _cancelStartupStallWatchdog();
+        _playOperationToken++;
+        unawaited(_player.stop().catchError((_) {}));
         _currentSong = null;
         _currentIndex = -1;
+        _isPlaying = false;
+        _isLoading = false;
+        _position = Duration.zero;
+        _duration = Duration.zero;
+        _setBufferedPosition(Duration.zero);
+        _emitPositionChange(Duration.zero);
+        _emitSongChange(null);
         _updateNotification();
       }
     } else if (index == _currentIndex + 1) {
