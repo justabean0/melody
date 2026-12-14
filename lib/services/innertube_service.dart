@@ -11,6 +11,7 @@ import 'anti_bot_service.dart';
 import 'database_service.dart';
 import 'log_service.dart';
 import 'recommendation_service.dart';
+import 'stream_resolver_service.dart';
 
 class InnerTubeService {
   static const String _baseUrl = 'https://music.youtube.com/youtubei/v1';
@@ -187,7 +188,7 @@ class InnerTubeService {
       if (response.statusCode == 200) {
         return jsonDecode(response.body) as Map<String, dynamic>?;
       } else if (response.statusCode == 403 || response.statusCode == 429) {
-        AntiBotService.tripOnBotDetected('Browse HTTP ${response.statusCode}');
+        AntiBotService.tripSearchBotDetected('Browse HTTP ${response.statusCode}');
       }
     } catch (e) {
       debugPrint('InnerTubeService._browse failed for $browseId: $e');
@@ -1434,76 +1435,72 @@ class InnerTubeService {
     );
   }
 
-  /// Safe fallback search using Invidious companion proxy when rate-limited or in safe mode (songs only)
+  /// Safe fallback search using healthy Invidious companion proxy instances (songs only).
+  /// Returns an empty [SearchResult] immediately when the pool is empty, demoted,
+  /// times out, errors, or returns 0 results so caller can fall back cleanly.
   static Future<SearchResult> _searchViaSafeProxy(String query) async {
-    try {
-      final uri = Uri.parse(
-          'https://yt.chocolatemoo53.com/api/v1/search?q=${Uri.encodeComponent(query)}&type=video');
-      final res = await _httpClient.get(uri).timeout(const Duration(seconds: 5));
-
-      if (res.statusCode == 200) {
-        final items = jsonDecode(res.body) as List<dynamic>;
-        final songs = <Song>[];
-        final videos = <Song>[];
-
-        for (final item in items.take(25)) {
-          final vid = item['videoId'] as String?;
-          final title = item['title'] as String?;
-          final rawAuthor = item['author'] as String? ?? 'Unknown Artist';
-          final cleanedAuthor = cleanArtistText(rawAuthor);
-          final author = cleanedAuthor.isNotEmpty ? cleanedAuthor : 'Unknown Artist';
-          final durationSec = (item['lengthSeconds'] is int)
-              ? (item['lengthSeconds'] as int)
-              : (int.tryParse(item['lengthSeconds']?.toString() ?? '') ?? 0);
-          if (vid == null || title == null) continue;
-
-          final song = Song(
-            id: vid,
-            title: title,
-            artist: author,
-            duration: durationSec,
-            thumbnailUrl: 'https://i.ytimg.com/vi/$vid/hqdefault.jpg',
-            isVideo: false,
-          );
-          songs.add(song);
-        }
-
-        return SearchResult(
-          songs: songs,
-          videos: videos,
-          albums: const [],
-          artists: const [],
-          playlists: const [],
-        );
-      }
-    } catch (e) {
-      debugPrint('InnerTubeService safe proxy search error: $e');
+    final instances = StreamResolverService.getAvailableHealthyInstances();
+    if (instances.isEmpty) {
+      return const SearchResult();
     }
 
-    // Resilient fallback to YoutubeExplode if safe proxy times out or encounters network error (songs only)
-    try {
-      final ytResults = await _ytExplode.search.search(query).timeout(const Duration(seconds: 4));
-      final songs = <Song>[];
-      for (final item in ytResults.take(25)) {
-        final cleanedAuthor = cleanArtistText(item.author);
-        final song = Song(
-          id: item.id.value,
-          title: item.title,
-          artist: cleanedAuthor.isNotEmpty ? cleanedAuthor : 'Unknown Artist',
-          duration: item.duration?.inSeconds ?? 0,
-          thumbnailUrl: 'https://i.ytimg.com/vi/${item.id.value}/hqdefault.jpg',
-          isVideo: false,
+    for (final instance in instances.take(2)) {
+      try {
+        final uri = Uri.parse(
+          '$instance/api/v1/search?q=${Uri.encodeComponent(query)}&type=video',
         );
-        songs.add(song);
+        final res = await _httpClient.get(uri).timeout(const Duration(seconds: 5));
+
+        if (res.statusCode == 200) {
+          final decoded = jsonDecode(res.body);
+          if (decoded is! List<dynamic> || decoded.isEmpty) {
+            StreamResolverService.markInstanceFailed(instance);
+            continue;
+          }
+          final songs = <Song>[];
+          final videos = <Song>[];
+
+          for (final item in decoded.take(25)) {
+            if (item is! Map<String, dynamic>) continue;
+            final vid = item['videoId'] as String?;
+            final title = item['title'] as String?;
+            final rawAuthor = item['author'] as String? ?? 'Unknown Artist';
+            final cleanedAuthor = cleanArtistText(rawAuthor);
+            final author = cleanedAuthor.isNotEmpty ? cleanedAuthor : 'Unknown Artist';
+            final durationSec = (item['lengthSeconds'] is int)
+                ? (item['lengthSeconds'] as int)
+                : (int.tryParse(item['lengthSeconds']?.toString() ?? '') ?? 0);
+            if (vid == null || title == null) continue;
+
+            final song = Song(
+              id: vid,
+              title: title,
+              artist: author,
+              duration: durationSec,
+              thumbnailUrl: 'https://i.ytimg.com/vi/$vid/hqdefault.jpg',
+              isVideo: false,
+            );
+            songs.add(song);
+          }
+
+          if (songs.isNotEmpty) {
+            return SearchResult(
+              songs: songs,
+              videos: videos,
+              albums: const [],
+              artists: const [],
+              playlists: const [],
+            );
+          }
+          StreamResolverService.markInstanceFailed(instance);
+        } else {
+          StreamResolverService.markInstanceFailed(instance);
+        }
+      } catch (e) {
+        StreamResolverService.markInstanceFailed(instance);
+        debugPrint('InnerTubeService safe proxy search error on $instance: $e');
       }
-      return SearchResult(
-        songs: songs,
-        videos: const [],
-        albums: const [],
-        artists: const [],
-        playlists: const [],
-      );
-    } catch (_) {}
+    }
 
     return const SearchResult();
   }
@@ -1512,8 +1509,13 @@ class InnerTubeService {
   static DateTime? _lastSafeProxyLogAt;
 
   static void _logSafeProxyRouteOnce() {
-    final reason = AntiBotService.activeReason ?? 'Cooldown';
-    final untilMs = AntiBotService.safeModeUntil?.millisecondsSinceEpoch ?? 0;
+    final reason = AntiBotService.searchActiveReason ??
+        AntiBotService.activeReason ??
+        'Cooldown';
+    final untilMs = (AntiBotService.searchSafeModeUntil ??
+                AntiBotService.safeModeUntil)
+            ?.millisecondsSinceEpoch ??
+        0;
     final key = '$reason|$untilMs';
     final now = DateTime.now();
     if (_lastSafeProxyLogKey == key &&
@@ -1530,6 +1532,60 @@ class InnerTubeService {
     debugPrint(
       '🛡️ InnerTubeService: Anti-bot shield active ($reason). Routing search via safe proxy...',
     );
+  }
+
+  static Future<({SearchResult result, bool botBlocked})> _executeDirectSearch(
+    String clean, {
+    required SearchFilter filter,
+    required String effectiveGl,
+    String? hl,
+  }) async {
+    try {
+      if (effectiveGl == 'IN' && visitorData == null) {
+        await fetchVisitorData();
+      }
+
+      final body = <String, dynamic>{
+        ..._clientContext(gl: effectiveGl, hl: hl),
+        'query': clean,
+      };
+      if (filter.params != null) {
+        body['params'] = filter.params;
+      }
+
+      final res = await _httpClient
+          .post(
+            Uri.parse('$_baseUrl/search'),
+            headers: _headers(gl: effectiveGl),
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 8));
+
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final parsed = parseSearchResponse(data, filter: filter);
+        return (result: parsed, botBlocked: false);
+      } else if (res.statusCode == 403 || res.statusCode == 429) {
+        AntiBotService.tripSearchBotDetected('Search HTTP ${res.statusCode}');
+        return (result: const SearchResult(), botBlocked: true);
+      }
+    } catch (e) {
+      final errStr = e.toString().toUpperCase();
+      final isBotCheck = errStr.contains('403') ||
+          errStr.contains('429') ||
+          errStr.contains('UNPLAYABLE') ||
+          errStr.contains('LOGIN_REQUIRED') ||
+          errStr.contains('BOT');
+
+      if (e is! FormatException && isBotCheck) {
+        debugPrint('Direct search encountered bot check ($e). Tripping search anti-bot shield...');
+        AntiBotService.tripSearchBotDetected('Search bot check: $e');
+        return (result: const SearchResult(), botBlocked: true);
+      } else {
+        debugPrint('Direct search failed ($e).');
+      }
+    }
+    return (result: const SearchResult(), botBlocked: false);
   }
 
   /// Search music, albums, artists, playlists using real InnerTube POST endpoint
@@ -1550,56 +1606,51 @@ class InnerTubeService {
       AntiBotService.recordSearch(query: clean);
     }
 
-    // If proactive anti-bot shield is active, route search directly through safe proxy
-    if (AntiBotService.isSafeModeActive) {
-      _logSafeProxyRouteOnce();
-      return _searchViaSafeProxy(clean);
-    }
-
     final effectiveGl = (gl != null && gl.isNotEmpty) ? gl : _gl;
-    try {
-      if (effectiveGl == 'IN' && visitorData == null) {
-        await fetchVisitorData();
-      }
+    final supportsSafeProxy = filter == SearchFilter.all ||
+        filter == SearchFilter.songs ||
+        filter == SearchFilter.videos;
 
-      final body = <String, dynamic>{
-        ..._clientContext(gl: effectiveGl, hl: hl),
-        'query': clean,
-      };
-      if (filter.params != null) {
-        body['params'] = filter.params;
-      }
-
-      final res = await _httpClient.post(
-        Uri.parse('$_baseUrl/search'),
-        headers: _headers(gl: effectiveGl),
-        body: jsonEncode(body),
-      ).timeout(const Duration(seconds: 8));
-
-      if (res.statusCode == 200) {
-        final data = jsonDecode(res.body) as Map<String, dynamic>;
-        final parsed = parseSearchResponse(data, filter: filter);
-        if (!parsed.isEmpty) {
-          return parsed;
+    // If Search/Browse Safe Mode is active, try safe proxy first (for song-compatible tabs),
+    // then automatically fall back to direct InnerTube /search if proxy pool is empty,
+    // demoted, times out, errors, or returns 0 results.
+    if (AntiBotService.isSearchSafeModeActive) {
+      if (supportsSafeProxy) {
+        _logSafeProxyRouteOnce();
+        final proxyRes = await _searchViaSafeProxy(clean);
+        if (!proxyRes.isEmpty) {
+          return proxyRes;
         }
-      } else if (res.statusCode == 403 || res.statusCode == 429) {
-        AntiBotService.tripOnBotDetected('Search HTTP ${res.statusCode}');
-        return _searchViaSafeProxy(clean);
+        LogService.warning(
+          'Safe proxy search unavailable/empty for "$clean"; falling back to direct InnerTube /search.',
+          tag: 'InnerTubeService',
+        );
       }
-    } catch (e) {
-      final errStr = e.toString().toUpperCase();
-      final isBotCheck = errStr.contains('403') ||
-          errStr.contains('429') ||
-          errStr.contains('UNPLAYABLE') ||
-          errStr.contains('LOGIN_REQUIRED') ||
-          errStr.contains('BOT');
-
-      if (e is! FormatException && isBotCheck) {
-        debugPrint('Direct search encountered bot check ($e). Tripping anti-bot shield & falling back to safe proxy...');
-        AntiBotService.tripOnBotDetected('Search bot check: $e');
-        return _searchViaSafeProxy(clean);
-      } else {
-        debugPrint('Direct search failed ($e). Falling back to YoutubeExplode (songs only)...');
+      final directFallback = await _executeDirectSearch(
+        clean,
+        filter: filter,
+        effectiveGl: effectiveGl,
+        hl: hl,
+      );
+      if (!directFallback.result.isEmpty) {
+        return directFallback.result;
+      }
+    } else {
+      final direct = await _executeDirectSearch(
+        clean,
+        filter: filter,
+        effectiveGl: effectiveGl,
+        hl: hl,
+      );
+      if (!direct.result.isEmpty) {
+        return direct.result;
+      }
+      if (direct.botBlocked && supportsSafeProxy) {
+        _logSafeProxyRouteOnce();
+        final proxyRes = await _searchViaSafeProxy(clean);
+        if (!proxyRes.isEmpty) {
+          return proxyRes;
+        }
       }
     }
 
@@ -2747,7 +2798,7 @@ class InnerTubeService {
       return cached;
     }
 
-    if (AntiBotService.isSafeModeActive) {
+    if (AntiBotService.isSearchSafeModeActive) {
       return (songs: const <Song>[], relatedBrowseId: null);
     }
 
@@ -2791,7 +2842,7 @@ class InnerTubeService {
                       parsed.automixParams!.isNotEmpty);
           if ((mergedSongs.length <= 2 || nonSeedCount <= 2) &&
               hasAutomixFollowUp &&
-              !AntiBotService.isSafeModeActive) {
+              !AntiBotService.isSearchSafeModeActive) {
             final followUpBody = <String, dynamic>{
               ..._clientContext(gl: effectiveGl, hl: effectiveHl),
               'videoId': (parsed.automixVideoId != null &&
@@ -2831,7 +2882,7 @@ class InnerTubeService {
                 }
               } else if (followUpResponse.statusCode == 403 ||
                   followUpResponse.statusCode == 429) {
-                AntiBotService.tripOnBotDetected(
+                AntiBotService.tripSearchBotDetected(
                     'WatchNext automix HTTP ${followUpResponse.statusCode}');
               }
             } catch (e) {
@@ -2850,7 +2901,7 @@ class InnerTubeService {
           return result;
         }
       } else if (response.statusCode == 403 || response.statusCode == 429) {
-        AntiBotService.tripOnBotDetected('WatchNext HTTP ${response.statusCode}');
+        AntiBotService.tripSearchBotDetected('WatchNext HTTP ${response.statusCode}');
       }
     } catch (e) {
       debugPrint('InnerTubeService.getWatchNextMix failed for $cleanId: $e');
@@ -2901,7 +2952,7 @@ class InnerTubeService {
       return cached;
     }
 
-    if (AntiBotService.isSafeModeActive) {
+    if (AntiBotService.isSearchSafeModeActive) {
       return const [];
     }
 
@@ -2973,7 +3024,7 @@ class InnerTubeService {
     List<Song> relatedTabSongs = const [];
     if (mix.relatedBrowseId != null &&
         mix.relatedBrowseId!.isNotEmpty &&
-        !AntiBotService.isSafeModeActive) {
+        !AntiBotService.isSearchSafeModeActive) {
       relatedTabSongs = await browseRelatedTracks(
         mix.relatedBrowseId!,
         gl: gl,
@@ -3008,7 +3059,7 @@ class InnerTubeService {
       return relatedTracks;
     }
 
-    if (clientOverride == null && !AntiBotService.isSafeModeActive) {
+    if (clientOverride == null && !AntiBotService.isSearchSafeModeActive) {
       try {
         final video = await _ytExplode.videos.get(yt.VideoId(videoId));
         final related = await _ytExplode.videos.getRelatedVideos(video);
@@ -3388,7 +3439,7 @@ class InnerTubeService {
     String? hl,
   }) async {
     final clean = query.trim();
-    if (clean.isEmpty || AntiBotService.isSafeModeActive) {
+    if (clean.isEmpty || AntiBotService.isSearchSafeModeActive) {
       return (shows: const <BrowseMediaItem>[], episodes: const <Song>[]);
     }
 

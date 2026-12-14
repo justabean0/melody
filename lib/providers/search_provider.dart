@@ -6,7 +6,7 @@ import '../services/innertube_service.dart';
 import '../services/log_service.dart';
 
 class SearchProvider extends ChangeNotifier {
-  static const Duration defaultLiveSearchDebounce = Duration(milliseconds: 450);
+  static const Duration defaultLiveSearchDebounce = Duration(milliseconds: 1200);
 
   final Duration liveSearchDebounce;
   Timer? _liveSearchTimer;
@@ -36,6 +36,8 @@ class SearchProvider extends ChangeNotifier {
   bool get hasSearched => _hasSearched;
 
   bool _isDisposed = false;
+  String? _inflightSearchKey;
+  Future<SearchResult>? _inflightSearchFuture;
 
   SearchProvider({
     this.liveSearchDebounce = defaultLiveSearchDebounce,
@@ -48,6 +50,8 @@ class SearchProvider extends ChangeNotifier {
     _isDisposed = true;
     _liveSearchTimer?.cancel();
     _liveSearchTimer = null;
+    _inflightSearchKey = null;
+    _inflightSearchFuture = null;
     _searchRequestToken++;
     super.dispose();
   }
@@ -66,6 +70,8 @@ class SearchProvider extends ChangeNotifier {
     _liveSearchTimer?.cancel();
     _filter = f;
     _isLoading = false;
+    _inflightSearchKey = null;
+    _inflightSearchFuture = null;
     _searchRequestToken++;
     notifyListeners();
   }
@@ -81,6 +87,8 @@ class SearchProvider extends ChangeNotifier {
       _results = const SearchResult();
       _hasSearched = false;
       _isLoading = false;
+      _inflightSearchKey = null;
+      _inflightSearchFuture = null;
       notifyListeners();
       return;
     }
@@ -92,10 +100,13 @@ class SearchProvider extends ChangeNotifier {
     if (_hasSearched || _isLoading) {
       _hasSearched = false;
       _isLoading = false;
+      _inflightSearchKey = null;
+      _inflightSearchFuture = null;
       notifyListeners();
     }
 
-    if (clean.length >= 2) {
+    final isDeleting = clean.length < previousClean.length;
+    if (!isDeleting && clean.length >= 3) {
       _liveSearchTimer = Timer(liveSearchDebounce, () {
         if (_isDisposed || token != _searchRequestToken) return;
         unawaited(performSearch(clean, recordHistory: false));
@@ -119,6 +130,12 @@ class SearchProvider extends ChangeNotifier {
     _liveSearchTimer?.cancel();
     final clean = query.trim();
     if (clean.isEmpty) return;
+
+    final activeFilter = _filter;
+    final searchKey = '${activeFilter.name}|$clean';
+    final existingFuture =
+        (_inflightSearchKey == searchKey) ? _inflightSearchFuture : null;
+
     final token = ++_searchRequestToken;
 
     _query = clean;
@@ -127,7 +144,7 @@ class SearchProvider extends ChangeNotifier {
     _suggestions = [];
 
     LogService.recordBreadcrumb(
-      'Search performed: "$clean" (${_filter.name})',
+      'Search performed: "$clean" (${activeFilter.name})',
       category: 'search',
     );
 
@@ -139,14 +156,25 @@ class SearchProvider extends ChangeNotifier {
     }
     notifyListeners();
 
+    final searchFuture = existingFuture ??
+        InnerTubeService.search(clean, filter: activeFilter);
+    if (existingFuture == null) {
+      _inflightSearchKey = searchKey;
+      _inflightSearchFuture = searchFuture;
+    }
+
     try {
-      final res = await InnerTubeService.search(clean, filter: _filter);
+      final res = await searchFuture;
       if (_isDisposed || token != _searchRequestToken) return;
       _results = res;
     } catch (_) {
       if (_isDisposed || token != _searchRequestToken) return;
       _results = const SearchResult();
     } finally {
+      if (identical(_inflightSearchFuture, searchFuture)) {
+        _inflightSearchKey = null;
+        _inflightSearchFuture = null;
+      }
       if (!_isDisposed && token == _searchRequestToken) {
         _isLoading = false;
         notifyListeners();

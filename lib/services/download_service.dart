@@ -63,7 +63,8 @@ class DownloadService extends ChangeNotifier {
       : _httpClientOverride = null,
         _localAudioOverride = null,
         _streamResolverOverride = null,
-        _tempDirOverride = null {
+        _tempDirOverride = null,
+        _thumbnailDirOverride = null {
     downloader = _defaultDownloadPipeline;
   }
 
@@ -74,11 +75,13 @@ class DownloadService extends ChangeNotifier {
     LocalAudioService? localAudioService,
     DownloadStreamResolver? streamResolver,
     Directory? tempDirectory,
+    Directory? thumbnailDirectory,
     bool useDefaultPipeline = false,
   })  : _httpClientOverride = httpClient,
         _localAudioOverride = localAudioService,
         _streamResolverOverride = streamResolver,
-        _tempDirOverride = tempDirectory {
+        _tempDirOverride = tempDirectory,
+        _thumbnailDirOverride = thumbnailDirectory {
     if (useDefaultPipeline && downloader == null) {
       downloader = _defaultDownloadPipeline;
     }
@@ -91,12 +94,14 @@ class DownloadService extends ChangeNotifier {
   final LocalAudioService? _localAudioOverride;
   final DownloadStreamResolver? _streamResolverOverride;
   final Directory? _tempDirOverride;
+  final Directory? _thumbnailDirOverride;
 
   static const int maxConcurrentBulkDownloads = 2;
 
   final Map<String, TrackDownloadState> _states = {};
   final Map<String, String> _songToContentUri = {};
   final Map<String, String> _songToDisplayName = {};
+  final Map<String, String> _songToLocalThumbnailPath = {};
 
   bool _isBulkDownloading = false;
   bool _bulkCancelRequested = false;
@@ -144,6 +149,10 @@ class DownloadService extends ChangeNotifier {
       final displayName = entry.value['displayName']?.toString();
       if (displayName != null && displayName.isNotEmpty) {
         _songToDisplayName[entry.key] = displayName;
+      }
+      final localThumb = entry.value['localThumbnailPath']?.toString();
+      if (localThumb != null && localThumb.isNotEmpty) {
+        _songToLocalThumbnailPath[entry.key] = localThumb;
       }
       _states[entry.key] = TrackDownloadState(
         status: DownloadStatus.downloaded,
@@ -202,6 +211,10 @@ class DownloadService extends ChangeNotifier {
         if (matched.displayName.isNotEmpty) {
           _songToDisplayName[songId] = matched.displayName;
         }
+        final localThumb = record['localThumbnailPath']?.toString();
+        if (localThumb != null && localThumb.isNotEmpty) {
+          _songToLocalThumbnailPath[songId] = localThumb;
+        }
         _states[songId] = TrackDownloadState(
           status: DownloadStatus.downloaded,
           progress: 1.0,
@@ -212,6 +225,7 @@ class DownloadService extends ChangeNotifier {
         // Track was deleted externally from Music/Melody/
         _songToContentUri.remove(songId);
         _songToDisplayName.remove(songId);
+        _songToLocalThumbnailPath.remove(songId);
         if (_states[songId]?.status == DownloadStatus.downloaded) {
           _states.remove(songId);
         }
@@ -246,6 +260,24 @@ class DownloadService extends ChangeNotifier {
       return mapped;
     }
     return _localAudio.lookupMatch(song)?.contentUri;
+  }
+
+  /// Returns a per-track cached thumbnail file path for [song] if available.
+  String? cachedLocalThumbnailPathFor(Song song) {
+    final mapped = _songToLocalThumbnailPath[song.id];
+    if (mapped != null && mapped.isNotEmpty) {
+      return mapped;
+    }
+    final matchThumb = _localAudio.lookupMatch(song)?.localThumbnailPath;
+    if (matchThumb != null && matchThumb.isNotEmpty) {
+      return matchThumb;
+    }
+    final persisted =
+        DatabaseService.getDownloadedTracks()[song.id]?['localThumbnailPath']?.toString();
+    if (persisted != null && persisted.isNotEmpty) {
+      return persisted;
+    }
+    return null;
   }
 
   /// Matches an arbitrary [song] against already scanned or persisted `Music/Melody/` tracks.
@@ -304,6 +336,41 @@ class DownloadService extends ChangeNotifier {
 
   bool isSongDownloaded(Song song) =>
       song.isLocal || song.hasLocalSource || isDownloaded(song.id) || localUriFor(song) != null;
+
+  Future<Directory?> _resolveThumbnailDir() async {
+    if (_thumbnailDirOverride != null) return _thumbnailDirOverride;
+    try {
+      final support = await getApplicationSupportDirectory();
+      return Directory(p.join(support.path, 'melody_art'));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String?> _cacheLocalThumbnail(Song song, http.Client client) async {
+    final url = song.thumbnailUrl.trim();
+    if (!url.startsWith('http://') && !url.startsWith('https://')) {
+      return null;
+    }
+    try {
+      final dir = await _resolveThumbnailDir();
+      if (dir == null) return null;
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      final safeId = song.id.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+      final file = File(p.join(dir.path, '$safeId.img'));
+      final res = await client.get(Uri.parse(url)).timeout(const Duration(seconds: 4));
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        final contentType = res.headers['content-type']?.toLowerCase() ?? '';
+        if (contentType.isEmpty || contentType.startsWith('image/')) {
+          await file.writeAsBytes(res.bodyBytes, flush: true);
+          return file.path;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
 
   Future<Directory> _resolveTempDir() async {
     if (_tempDirOverride != null) return _tempDirOverride;
@@ -527,6 +594,8 @@ class DownloadService extends ChangeNotifier {
         tag: 'DownloadService',
       );
 
+      final localThumbPath = await _cacheLocalThumbnail(song, client);
+
       await DatabaseService.saveDownloadedTrackRecord(
         songId: song.id,
         contentUri: saved.contentUri,
@@ -534,6 +603,7 @@ class DownloadService extends ChangeNotifier {
         title: song.title,
         artist: song.artist,
         thumbnailUrl: song.thumbnailUrl,
+        localThumbnailPath: localThumbPath,
         durationSeconds: song.duration,
         album: song.album,
         artistId: song.artistId,
@@ -541,12 +611,16 @@ class DownloadService extends ChangeNotifier {
       );
       _songToContentUri[song.id] = saved.contentUri;
       _songToDisplayName[song.id] = saved.displayName;
+      if (localThumbPath != null && localThumbPath.isNotEmpty) {
+        _songToLocalThumbnailPath[song.id] = localThumbPath;
+      }
       _localAudio.registerDownloadMatch(
         songId: song.id,
         contentUri: saved.contentUri,
         title: song.title,
         artist: song.artist,
         thumbnailUrl: song.thumbnailUrl,
+        localThumbnailPath: localThumbPath,
         durationSeconds: song.duration,
       );
 
@@ -729,6 +803,8 @@ class DownloadService extends ChangeNotifier {
     final removedState = _states.remove(songId);
     final removedUri = _songToContentUri.remove(songId);
     _songToDisplayName.remove(songId);
+    final removedThumbPath = _songToLocalThumbnailPath.remove(songId) ??
+        persistedRecord?['localThumbnailPath']?.toString();
     final resolvedUri = removedUri ??
         removedState?.filePath ??
         persistedRecord?['contentUri']?.toString() ??
@@ -753,6 +829,14 @@ class DownloadService extends ChangeNotifier {
     if (resolvedUri != null && resolvedUri.isNotEmpty) {
       await _localAudio.deleteTrackUri(resolvedUri);
     }
+    if (removedThumbPath != null && removedThumbPath.isNotEmpty) {
+      try {
+        final f = File(removedThumbPath);
+        if (await f.exists()) {
+          await f.delete();
+        }
+      } catch (_) {}
+    }
   }
 
   @visibleForTesting
@@ -769,6 +853,7 @@ class DownloadService extends ChangeNotifier {
     _states.clear();
     _songToContentUri.clear();
     _songToDisplayName.clear();
+    _songToLocalThumbnailPath.clear();
     _isBulkDownloading = false;
     _bulkCancelRequested = false;
     _bulkCompletedCount = 0;

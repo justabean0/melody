@@ -21,7 +21,9 @@ import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.media.app.NotificationCompat.MediaStyle
+import java.io.File
 import java.net.URL
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 class MediaNotificationService : Service() {
@@ -44,14 +46,20 @@ class MediaNotificationService : Service() {
         const val ACTION_STOP = "com.melody.music.ACTION_STOP"
         const val ACTION_DISMISS = "com.melody.music.ACTION_DISMISS"
 
+        const val EXTRA_TRACK_ID = "extra_track_id"
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_ARTIST = "extra_artist"
         const val EXTRA_IS_PLAYING = "extra_is_playing"
         const val EXTRA_THUMBNAIL_URL = "extra_thumbnail_url"
+        const val EXTRA_LOCAL_URI = "extra_local_uri"
+        const val EXTRA_LOCAL_THUMBNAIL_PATH = "extra_local_thumbnail_path"
         const val EXTRA_DURATION_MS = "extra_duration_ms"
         const val EXTRA_POSITION_MS = "extra_position_ms"
     }
 
+    private val artworkGeneration = AtomicLong(0L)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var currentTrackId: String? = null
     private var currentTitle: String = "Melody"
     private var currentArtist: String = "Playing music"
     private var currentDurationMs: Long = 0L
@@ -60,6 +68,9 @@ class MediaNotificationService : Service() {
     private var currentIsPlaying: Boolean = false
     private var mediaSession: MediaSessionCompat? = null
     private var currentThumbnailUrl: String? = null
+    private var currentLocalUri: String? = null
+    private var currentLocalThumbnailPath: String? = null
+    private var currentArtUri: String? = null
     private var currentArtwork: Bitmap? = null
 
     private fun getCurrentLivePositionMs(): Long {
@@ -125,10 +136,17 @@ class MediaNotificationService : Service() {
     }
 
     override fun onDestroy() {
+        artworkGeneration.incrementAndGet()
         cancelIdleTeardown()
         if (activeInstance == this) {
             activeInstance = null
         }
+        currentTrackId = null
+        currentThumbnailUrl = null
+        currentLocalUri = null
+        currentLocalThumbnailPath = null
+        currentArtUri = null
+        currentArtwork = null
         mediaSession?.isActive = false
         mediaSession?.release()
         mediaSession = null
@@ -206,7 +224,14 @@ class MediaNotificationService : Service() {
     }
 
     private fun stopPlaybackService() {
+        artworkGeneration.incrementAndGet()
         cancelIdleTeardown()
+        currentTrackId = null
+        currentThumbnailUrl = null
+        currentLocalUri = null
+        currentLocalThumbnailPath = null
+        currentArtUri = null
+        currentArtwork = null
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -276,11 +301,21 @@ class MediaNotificationService : Service() {
 
         val title = intent.getStringExtra(EXTRA_TITLE) ?: currentTitle
         val artist = intent.getStringExtra(EXTRA_ARTIST) ?: currentArtist
+        val trackId = intent.getStringExtra(EXTRA_TRACK_ID)?.takeIf { it.isNotBlank() }
+            ?: "$title|$artist"
         val isPlaying = intent.getBooleanExtra(EXTRA_IS_PLAYING, currentIsPlaying)
-        val thumbnailUrl = intent.getStringExtra(EXTRA_THUMBNAIL_URL)
+        val thumbnailUrl = intent.getStringExtra(EXTRA_THUMBNAIL_URL)?.takeIf { it.isNotBlank() }
+        val localUri = intent.getStringExtra(EXTRA_LOCAL_URI)?.takeIf { it.isNotBlank() }
+        val localThumbnailPath = intent.getStringExtra(EXTRA_LOCAL_THUMBNAIL_PATH)?.takeIf { it.isNotBlank() }
         val durationMs = intent.getLongExtra(EXTRA_DURATION_MS, currentDurationMs)
         val positionMs = intent.getLongExtra(EXTRA_POSITION_MS, currentPositionMs)
 
+        val trackChanged = trackId != currentTrackId
+        val artworkSourceChanged = thumbnailUrl != currentThumbnailUrl ||
+            localUri != currentLocalUri ||
+            localThumbnailPath != currentLocalThumbnailPath
+
+        currentTrackId = trackId
         currentTitle = title
         currentArtist = artist
         currentIsPlaying = isPlaying
@@ -295,17 +330,28 @@ class MediaNotificationService : Service() {
         // Update PlaybackStateCompat with accurate position and elapsed time
         updatePlaybackState(isPlaying, positionMs)
 
-        // Check if artwork needs to be fetched or cleared for local tracks without art
-        if (thumbnailUrl.isNullOrEmpty()) {
-            currentThumbnailUrl = null
-            currentArtwork = null
-            updateMetadata(title, artist, null, durationMs)
-        } else if (thumbnailUrl != currentThumbnailUrl) {
+        if (trackChanged || artworkSourceChanged) {
+            val generation = artworkGeneration.incrementAndGet()
             currentThumbnailUrl = thumbnailUrl
+            currentLocalUri = localUri
+            currentLocalThumbnailPath = localThumbnailPath
+            currentArtUri = null
             currentArtwork = null
-            fetchArtworkAsync(thumbnailUrl, title, artist, durationMs, isPlaying)
+
+            // Immediately clear stale artwork metadata so previous song poster never lingers
+            updateMetadata(trackId, title, artist, null, durationMs, null)
+
+            if (localThumbnailPath != null || thumbnailUrl != null || localUri != null) {
+                fetchArtworkAsync(
+                    generation = generation,
+                    trackId = trackId,
+                    urlStr = thumbnailUrl,
+                    localThumbnailPath = localThumbnailPath,
+                    localUri = localUri
+                )
+            }
         } else {
-            updateMetadata(title, artist, currentArtwork, durationMs)
+            updateMetadata(trackId, title, artist, currentArtwork, durationMs, currentArtUri)
         }
 
         val notification = buildNotification(title, artist, isPlaying, currentArtwork)
@@ -353,11 +399,22 @@ class MediaNotificationService : Service() {
         mediaSession?.setPlaybackState(playbackState)
     }
 
-    private fun updateMetadata(title: String, artist: String, artwork: Bitmap?, durationMs: Long) {
+    private fun updateMetadata(
+        trackId: String?,
+        title: String,
+        artist: String,
+        artwork: Bitmap?,
+        durationMs: Long,
+        artUri: String? = null
+    ) {
         val metaBuilder = MediaMetadataCompat.Builder()
             .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
             .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, artist)
             .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, "Melody Music")
+
+        if (!trackId.isNullOrEmpty()) {
+            metaBuilder.putString(MediaMetadataCompat.METADATA_KEY_MEDIA_ID, trackId)
+        }
 
         if (durationMs > 0L) {
             metaBuilder.putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durationMs)
@@ -366,38 +423,132 @@ class MediaNotificationService : Service() {
         if (artwork != null) {
             metaBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, artwork)
             metaBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON, artwork)
+            if (!artUri.isNullOrEmpty()) {
+                metaBuilder.putString(MediaMetadataCompat.METADATA_KEY_ART_URI, artUri)
+                metaBuilder.putString(MediaMetadataCompat.METADATA_KEY_ALBUM_ART_URI, artUri)
+            } else {
+                metaBuilder.putString(MediaMetadataCompat.METADATA_KEY_ART_URI, null)
+                metaBuilder.putString(MediaMetadataCompat.METADATA_KEY_ALBUM_ART_URI, null)
+            }
+        } else {
+            metaBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, null)
+            metaBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON, null)
+            metaBuilder.putString(MediaMetadataCompat.METADATA_KEY_ART_URI, null)
+            metaBuilder.putString(MediaMetadataCompat.METADATA_KEY_ALBUM_ART_URI, null)
         }
         mediaSession?.setMetadata(metaBuilder.build())
     }
 
-    private fun fetchArtworkAsync(urlStr: String, title: String, artist: String, durationMs: Long, isPlaying: Boolean) {
-        thread {
-            try {
-                val bitmap: Bitmap? = if (urlStr.startsWith("content://") || urlStr.startsWith("file://")) {
-                    contentResolver.openInputStream(android.net.Uri.parse(urlStr))?.use { input ->
-                        BitmapFactory.decodeStream(input)
-                    }
-                } else {
-                    val url = URL(urlStr)
-                    val connection = url.openConnection()
-                    connection.connectTimeout = 3000
-                    connection.readTimeout = 3000
-                    connection.doInput = true
-                    connection.connect()
-                    connection.getInputStream().use { input ->
-                        BitmapFactory.decodeStream(input)
-                    }
+    private fun isSharedAlbumArtUri(uriStr: String?): Boolean {
+        return uriStr != null && uriStr.contains("/audio/albumart/", ignoreCase = true)
+    }
+
+    private fun decodeArtworkFromUri(uriStr: String): Bitmap? {
+        return try {
+            if (uriStr.startsWith("content://") || uriStr.startsWith("file://")) {
+                contentResolver.openInputStream(android.net.Uri.parse(uriStr))?.use { input ->
+                    BitmapFactory.decodeStream(input)
                 }
+            } else {
+                val url = URL(uriStr)
+                val connection = url.openConnection()
+                connection.connectTimeout = 3000
+                connection.readTimeout = 3000
+                connection.doInput = true
+                connection.connect()
+                connection.getInputStream().use { input ->
+                    BitmapFactory.decodeStream(input)
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun fetchArtworkAsync(
+        generation: Long,
+        trackId: String,
+        urlStr: String?,
+        localThumbnailPath: String?,
+        localUri: String?
+    ) {
+        thread {
+            if (generation != artworkGeneration.get()) return@thread
+
+            var bitmap: Bitmap? = null
+            var resolvedArtUri: String? = null
+
+            // 1. Prefer Melody's per-track cached thumbnail file (works offline & avoids album_id collisions)
+            if (!localThumbnailPath.isNullOrEmpty()) {
+                try {
+                    val file = File(localThumbnailPath)
+                    if (file.exists() && file.length() > 0L) {
+                        bitmap = BitmapFactory.decodeFile(file.absolutePath)
+                        if (bitmap != null) {
+                            resolvedArtUri = android.net.Uri.fromFile(file).toString()
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+
+            if (generation != artworkGeneration.get()) return@thread
+
+            // 2. If urlStr is Android's shared albumart/<album_id> and we have a localUri, prefer per-file embedded art first
+            if (bitmap == null && isSharedAlbumArtUri(urlStr) && !localUri.isNullOrEmpty()) {
+                bitmap = LocalAudioHandler.extractEmbeddedArtwork(this, localUri)
+            }
+
+            if (generation != artworkGeneration.get()) return@thread
+
+            // 3. Try explicit thumbnail URL (http(s) / file / content)
+            if (bitmap == null && !urlStr.isNullOrEmpty() && !isSharedAlbumArtUri(urlStr)) {
+                bitmap = decodeArtworkFromUri(urlStr)
+                if (bitmap != null) {
+                    resolvedArtUri = urlStr
+                }
+            }
+
+            if (generation != artworkGeneration.get()) return@thread
+
+            // 4. Fallback to per-file embedded artwork when offline or when remote thumbnail failed/absent
+            if (bitmap == null && !localUri.isNullOrEmpty()) {
+                bitmap = LocalAudioHandler.extractEmbeddedArtwork(this, localUri)
+            }
+
+            if (generation != artworkGeneration.get()) return@thread
+
+            // 5. Last resort for non-Melody tracks with explicit albumart URI when no embedded/remote art existed
+            if (bitmap == null && isSharedAlbumArtUri(urlStr)) {
+                bitmap = decodeArtworkFromUri(urlStr!!)
+            }
+
+            mainHandler.post {
+                if (generation != artworkGeneration.get() ||
+                    trackId != currentTrackId ||
+                    mediaSession == null
+                ) {
+                    return@post
+                }
+
                 currentArtwork = bitmap
+                currentArtUri = if (bitmap != null) resolvedArtUri else null
+                updateMetadata(
+                    trackId = currentTrackId,
+                    title = currentTitle,
+                    artist = currentArtist,
+                    artwork = bitmap,
+                    durationMs = currentDurationMs,
+                    artUri = currentArtUri
+                )
 
-                updateMetadata(title, artist, bitmap, durationMs)
-
-                // Re-post notification with loaded artwork
                 val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                val updatedNotification = buildNotification(title, artist, isPlaying, bitmap)
+                val updatedNotification = buildNotification(
+                    currentTitle,
+                    currentArtist,
+                    currentIsPlaying,
+                    bitmap
+                )
                 manager.notify(NOTIFICATION_ID, updatedNotification)
-            } catch (_: Exception) {
-                currentArtwork = null
             }
         }
     }

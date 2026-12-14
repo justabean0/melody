@@ -22,6 +22,7 @@ class LocalAudioMatch {
   final String artist;
   final int durationSeconds;
   final String? thumbnailUrl;
+  final String? localThumbnailPath;
   final bool isMelodyDownload;
 
   const LocalAudioMatch({
@@ -31,6 +32,7 @@ class LocalAudioMatch {
     required this.artist,
     this.durationSeconds = 0,
     this.thumbnailUrl,
+    this.localThumbnailPath,
     this.isMelodyDownload = false,
   });
 }
@@ -49,6 +51,7 @@ class LocalAudioTrack {
   final String? albumArtUri;
   final String? videoId;
   final String? thumbnailUrl;
+  final String? localThumbnailPath;
   final String? artistId;
 
   const LocalAudioTrack({
@@ -65,6 +68,7 @@ class LocalAudioTrack {
     this.albumArtUri,
     this.videoId,
     this.thumbnailUrl,
+    this.localThumbnailPath,
     this.artistId,
   });
 
@@ -82,6 +86,7 @@ class LocalAudioTrack {
     String? albumArtUri,
     String? videoId,
     String? thumbnailUrl,
+    String? localThumbnailPath,
     String? artistId,
   }) {
     return LocalAudioTrack(
@@ -98,6 +103,7 @@ class LocalAudioTrack {
       albumArtUri: albumArtUri ?? this.albumArtUri,
       videoId: videoId ?? this.videoId,
       thumbnailUrl: thumbnailUrl ?? this.thumbnailUrl,
+      localThumbnailPath: localThumbnailPath ?? this.localThumbnailPath,
       artistId: artistId ?? this.artistId,
     );
   }
@@ -108,6 +114,7 @@ class LocalAudioTrack {
     final rawTitle = map['title']?.toString() ?? '';
     final rawArtist = map['artist']?.toString() ?? '';
     final displayName = map['displayName']?.toString() ?? '';
+    final isMelodyDownload = map['isMelodyDownload'] == true;
     final resolved = LocalAudioService.resolveFallbackMetadata(
       rawTitle: rawTitle,
       rawArtist: rawArtist,
@@ -127,10 +134,11 @@ class LocalAudioTrack {
           : int.tryParse(dateRaw?.toString() ?? '') ?? 0,
       relativePath: map['relativePath']?.toString() ?? '',
       displayName: displayName,
-      isMelodyDownload: map['isMelodyDownload'] == true,
-      albumArtUri: map['albumArtUri']?.toString(),
+      isMelodyDownload: isMelodyDownload,
+      albumArtUri: isMelodyDownload ? null : map['albumArtUri']?.toString(),
       videoId: map['videoId']?.toString(),
       thumbnailUrl: map['thumbnailUrl']?.toString(),
+      localThumbnailPath: map['localThumbnailPath']?.toString(),
       artistId: map['artistId']?.toString(),
     );
   }
@@ -138,9 +146,9 @@ class LocalAudioTrack {
   Song toSong() {
     final resolvedId =
         (videoId != null && videoId!.trim().isNotEmpty) ? videoId!.trim() : 'local_$id';
-    final resolvedThumb = (thumbnailUrl != null && thumbnailUrl!.trim().isNotEmpty)
-        ? thumbnailUrl!.trim()
-        : (albumArtUri ?? '');
+    final explicitThumb = (thumbnailUrl ?? '').trim();
+    final safeAlbumArt = isMelodyDownload ? '' : (albumArtUri ?? '').trim();
+    final resolvedThumb = explicitThumb.isNotEmpty ? explicitThumb : safeAlbumArt;
     return Song(
       id: resolvedId,
       title: title,
@@ -358,6 +366,7 @@ class LocalAudioService extends ChangeNotifier {
     final byMediaId = <String, MapEntry<String, Map<String, dynamic>>>{};
     final byDisplayStem = <String, MapEntry<String, Map<String, dynamic>>>{};
     final byExpectedStem = <String, MapEntry<String, Map<String, dynamic>>>{};
+    final byTitleArtist = <String, MapEntry<String, Map<String, dynamic>>>{};
 
     for (final entry in downloads.entries) {
       final rec = entry.value;
@@ -379,49 +388,59 @@ class LocalAudioService extends ChangeNotifier {
             '${_sanitizeNamePart(t, 'Melody Track')} - ${_sanitizeNamePart(a, 'Unknown Artist')}'
                 .toLowerCase();
         byExpectedStem[expectedStem] = entry;
+        final taKey = normalizeTitleArtistKey(t, a);
+        if (taKey != null) {
+          byTitleArtist[taKey] = entry;
+        }
       }
     }
 
     return tracks.map((track) {
       final trackStem = stripAudioExtension(track.displayName).toLowerCase();
       final titleStem = stripAudioExtension(track.title).toLowerCase();
+      final fallbackMeta = resolveFallbackMetadata(
+        rawTitle: track.title,
+        rawArtist: track.artist,
+        displayName: track.displayName,
+      );
+      final trackTaKey = normalizeTitleArtistKey(
+        fallbackMeta.title,
+        fallbackMeta.artist,
+      );
       final matched = byUri[track.contentUri] ??
           byMediaId[track.id] ??
           (trackStem.isNotEmpty ? byDisplayStem[trackStem] : null) ??
           (trackStem.isNotEmpty ? byExpectedStem[trackStem] : null) ??
           (track.isMelodyDownload && titleStem.isNotEmpty
               ? (byDisplayStem[titleStem] ?? byExpectedStem[titleStem])
+              : null) ??
+          (track.isMelodyDownload && trackTaKey != null
+              ? byTitleArtist[trackTaKey]
               : null);
 
       if (matched == null) {
-        final fallback = resolveFallbackMetadata(
-          rawTitle: track.title,
-          rawArtist: track.artist,
-          displayName: track.displayName,
-        );
-        if (fallback.title == track.title && fallback.artist == track.artist) {
+        if (fallbackMeta.title == track.title &&
+            fallbackMeta.artist == track.artist) {
           return track;
         }
-        return track.copyWith(title: fallback.title, artist: fallback.artist);
+        return track.copyWith(
+          title: fallbackMeta.title,
+          artist: fallbackMeta.artist,
+        );
       }
 
       final rec = matched.value;
       final recTitle = rec['title']?.toString().trim() ?? '';
       final recArtist = rec['artist']?.toString().trim() ?? '';
       final recThumb = rec['thumbnailUrl']?.toString().trim() ?? '';
+      final recLocalThumb = rec['localThumbnailPath']?.toString().trim() ?? '';
       final recDur = (rec['duration'] as num?)?.toInt() ?? 0;
       final recAlbum = rec['album']?.toString().trim();
       final recArtistId = rec['artistId']?.toString().trim();
 
-      final fallback = resolveFallbackMetadata(
-        rawTitle: track.title,
-        rawArtist: track.artist,
-        displayName: track.displayName,
-      );
-
-      final effectiveTitle = recTitle.isNotEmpty ? recTitle : fallback.title;
+      final effectiveTitle = recTitle.isNotEmpty ? recTitle : fallbackMeta.title;
       final effectiveArtist =
-          !isUnknownArtist(recArtist) ? recArtist : fallback.artist;
+          !isUnknownArtist(recArtist) ? recArtist : fallbackMeta.artist;
       final effectiveDurMs =
           track.durationMs > 0 ? track.durationMs : (recDur > 0 ? recDur * 1000 : 0);
 
@@ -435,6 +454,9 @@ class LocalAudioService extends ChangeNotifier {
         isMelodyDownload: true,
         videoId: matched.key,
         thumbnailUrl: recThumb.isNotEmpty ? recThumb : track.thumbnailUrl,
+        localThumbnailPath: recLocalThumb.isNotEmpty
+            ? recLocalThumb
+            : track.localThumbnailPath,
         artistId: (recArtistId != null && recArtistId.isNotEmpty)
             ? recArtistId
             : track.artistId,
@@ -475,6 +497,7 @@ class LocalAudioService extends ChangeNotifier {
       final artist = rec['artist']?.toString().trim() ?? '';
       final dur = (rec['duration'] as num?)?.toInt() ?? 0;
       final thumb = rec['thumbnailUrl']?.toString().trim();
+      final localThumb = rec['localThumbnailPath']?.toString().trim();
       final match = LocalAudioMatch(
         contentUri: uri,
         videoId: entry.key,
@@ -482,6 +505,8 @@ class LocalAudioService extends ChangeNotifier {
         artist: artist.isNotEmpty ? artist : 'Unknown Artist',
         durationSeconds: dur,
         thumbnailUrl: (thumb != null && thumb.isNotEmpty) ? thumb : null,
+        localThumbnailPath:
+            (localThumb != null && localThumb.isNotEmpty) ? localThumb : null,
         isMelodyDownload: true,
       );
       _videoIdIndex[entry.key] = match;
@@ -498,6 +523,7 @@ class LocalAudioService extends ChangeNotifier {
         durationSeconds:
             track.durationMs > 0 ? (track.durationMs / 1000).round() : 0,
         thumbnailUrl: track.thumbnailUrl,
+        localThumbnailPath: track.localThumbnailPath,
         isMelodyDownload: track.isMelodyDownload,
       );
       if (track.videoId != null && track.videoId!.isNotEmpty) {
@@ -519,6 +545,7 @@ class LocalAudioService extends ChangeNotifier {
     required String title,
     required String artist,
     String? thumbnailUrl,
+    String? localThumbnailPath,
     int durationSeconds = 0,
   }) {
     if (songId.isEmpty || contentUri.isEmpty) return;
@@ -531,6 +558,10 @@ class LocalAudioService extends ChangeNotifier {
       thumbnailUrl: (thumbnailUrl != null && thumbnailUrl.isNotEmpty)
           ? thumbnailUrl
           : null,
+      localThumbnailPath:
+          (localThumbnailPath != null && localThumbnailPath.isNotEmpty)
+              ? localThumbnailPath
+              : null,
       isMelodyDownload: true,
     );
     _videoIdIndex[songId] = match;

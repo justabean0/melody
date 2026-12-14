@@ -144,10 +144,13 @@ class MelodyApplication : Application() {
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "showNotification" -> {
+                    val trackId = call.argument<String>("trackId")
                     val title = call.argument<String>("title") ?: "Melody"
                     val artist = call.argument<String>("artist") ?: "Playing music"
                     val isPlaying = call.argument<Boolean>("isPlaying") ?: true
                     val thumbnailUrl = call.argument<String>("thumbnailUrl")
+                    val localUri = call.argument<String>("localUri")
+                    val localThumbnailPath = call.argument<String>("localThumbnailPath")
                     val durationMs = call.argument<Number>("durationMs")?.toLong() ?: 0L
                     val positionMs = call.argument<Number>("positionMs")?.toLong() ?: 0L
 
@@ -157,8 +160,17 @@ class MelodyApplication : Application() {
                         putExtra(MediaNotificationService.EXTRA_IS_PLAYING, isPlaying)
                         putExtra(MediaNotificationService.EXTRA_DURATION_MS, durationMs)
                         putExtra(MediaNotificationService.EXTRA_POSITION_MS, positionMs)
+                        if (!trackId.isNullOrEmpty()) {
+                            putExtra(MediaNotificationService.EXTRA_TRACK_ID, trackId)
+                        }
                         if (!thumbnailUrl.isNullOrEmpty()) {
                             putExtra(MediaNotificationService.EXTRA_THUMBNAIL_URL, thumbnailUrl)
+                        }
+                        if (!localUri.isNullOrEmpty()) {
+                            putExtra(MediaNotificationService.EXTRA_LOCAL_URI, localUri)
+                        }
+                        if (!localThumbnailPath.isNullOrEmpty()) {
+                            putExtra(MediaNotificationService.EXTRA_LOCAL_THUMBNAIL_PATH, localThumbnailPath)
                         }
                     }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

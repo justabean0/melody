@@ -84,6 +84,8 @@ class MelodyAudioService {
   bool _startupStallRetriedForCurrentTrack = false;
   bool _hasHadPlaybackProgress = false;
   bool _currentPlaybackUsedLocalUri = false;
+  String? _currentPlaybackLocalUri;
+  String? _currentPlaybackLocalThumbPath;
   bool _isPreparingSource = false;
   bool _isRecoveringStream = false;
   StreamSubscription<PlaybackEvent>? _playbackEventSub;
@@ -583,11 +585,19 @@ class MelodyAudioService {
       final durMs = _duration.inMilliseconds > 0
           ? _duration.inMilliseconds
           : (_currentSong!.duration * 1000);
+      final localUri = (_currentPlaybackLocalUri ?? _currentSong!.localUri ?? '').trim();
+      final localThumb = (_currentPlaybackLocalThumbPath ??
+              _downloadService.cachedLocalThumbnailPathFor(_currentSong!) ??
+              '')
+          .trim();
       const MethodChannel('com.melody.music/playback').invokeMethod('showNotification', {
+        'trackId': _currentSong!.id,
         'title': _currentSong!.title,
         'artist': _currentSong!.artist,
         'isPlaying': _isPlaying,
         'thumbnailUrl': _currentSong!.thumbnailUrl,
+        if (localUri.isNotEmpty) 'localUri': localUri,
+        if (localThumb.isNotEmpty) 'localThumbnailPath': localThumb,
         'durationMs': durMs,
         'positionMs': _position.inMilliseconds,
       });
@@ -978,6 +988,8 @@ class MelodyAudioService {
     _startupStallRetriedForCurrentTrack = false;
     _hasHadPlaybackProgress = false;
     _currentPlaybackUsedLocalUri = false;
+    _currentPlaybackLocalUri = null;
+    _currentPlaybackLocalThumbPath = null;
     _lastPrefetchedQueueTargetKey = null;
     _lastProgressPrewarmKey = null;
     _isPausedByUser = false;
@@ -1045,11 +1057,28 @@ class MelodyAudioService {
       bool playedLocally = false;
       final localCandidate = _lookupLocalSourceSync(_currentSong!);
       if (localCandidate != null) {
+        final matchThumb = localCandidate.match?.thumbnailUrl?.trim() ?? '';
+        final currentThumb = _currentSong!.thumbnailUrl.trim();
+        final shouldEnrichThumb = matchThumb.isNotEmpty &&
+            !matchThumb.contains('/audio/albumart/') &&
+            (currentThumb.isEmpty || currentThumb.contains('/audio/albumart/'));
+        if (shouldEnrichThumb) {
+          _currentSong = _currentSong!.copyWith(thumbnailUrl: matchThumb);
+          if (_currentIndex >= 0 && _currentIndex < _queue.length) {
+            _queue[_currentIndex] = _currentSong!;
+          }
+          _emitSongChange(_currentSong);
+        }
+        _currentPlaybackLocalThumbPath =
+            localCandidate.match?.localThumbnailPath ??
+                _downloadService.cachedLocalThumbnailPathFor(_currentSong!);
+
         final readable = await _localAudio.isLocalUriReadable(localCandidate.uri);
         if (_isDisposed || opToken != _playOperationToken || _isPausedByUser) return;
         if (readable) {
           try {
             _currentPlaybackUsedLocalUri = true;
+            _currentPlaybackLocalUri = localCandidate.uri;
             final localSource = _createAudioSource(localCandidate.uri);
             final started = await _prepareAndStartSource(
               localSource,
@@ -1065,6 +1094,7 @@ class MelodyAudioService {
             playedLocally = true;
           } catch (localErr) {
             _currentPlaybackUsedLocalUri = false;
+            _currentPlaybackLocalUri = null;
             try {
               await _player.stop();
             } catch (_) {}
@@ -1079,6 +1109,7 @@ class MelodyAudioService {
           }
         } else {
           _currentPlaybackUsedLocalUri = false;
+          _currentPlaybackLocalUri = null;
           LogService.warning(
             'Local URI missing/unreadable for ${_currentSong!.id} (${localCandidate.uri}); evicting stale entry and falling back to online stream',
             tag: 'AudioPlayer',
@@ -1092,6 +1123,7 @@ class MelodyAudioService {
 
       if (!playedLocally) {
         _currentPlaybackUsedLocalUri = false;
+        _currentPlaybackLocalUri = null;
         // 1. Resolve audio stream with instant cache check & hybrid fast path
         String streamUrl = await _resolveStreamUrl(
           _currentSong!,
@@ -1522,6 +1554,8 @@ class MelodyAudioService {
     _startupStallRetriedForCurrentTrack = false;
     _hasHadPlaybackProgress = false;
     _currentPlaybackUsedLocalUri = false;
+    _currentPlaybackLocalUri = null;
+    _currentPlaybackLocalThumbPath = null;
     _lastPrefetchedQueueTargetKey = null;
     _lastProgressPrewarmKey = null;
     _queue

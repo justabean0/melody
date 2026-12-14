@@ -2509,6 +2509,7 @@ class DatabaseService {
     required String title,
     required String artist,
     String? thumbnailUrl,
+    String? localThumbnailPath,
     int? durationSeconds,
     String? album,
     String? artistId,
@@ -2526,6 +2527,8 @@ class DatabaseService {
       'artist': cleanArtist,
       if (thumbnailUrl != null && thumbnailUrl.isNotEmpty)
         'thumbnailUrl': thumbnailUrl,
+      if (localThumbnailPath != null && localThumbnailPath.isNotEmpty)
+        'localThumbnailPath': localThumbnailPath,
       if (durationSeconds != null && durationSeconds > 0)
         'duration': durationSeconds,
       if (album != null && album.isNotEmpty) 'album': album,

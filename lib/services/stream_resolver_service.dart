@@ -289,27 +289,36 @@ class StreamResolverService {
     _instanceLatencyMs.removeWhere((inst, _) => !activeSet.contains(inst));
   }
 
-  /// Returns healthy instances ranked by availability and observed latency.
-  /// Demoted instances (failures or slow responses > 2500ms) are skipped during cooldown.
-  /// If all instances are in cooldown, returns instances sorted by earliest cooldown expiry.
-  static List<String> getHealthyInstances() {
+  /// Returns healthy instances currently NOT in cooldown, ranked by latency.
+  /// Returns an empty list if the pool is empty or all instances are demoted.
+  static List<String> getAvailableHealthyInstances() {
     final now = DateTime.now();
     _pruneInstanceTracking(now);
 
     final healthy = _activeInstances
         .where((inst) => !(_instanceCooldowns[inst]?.isAfter(now) ?? false))
         .toList();
+    if (healthy.isEmpty) return const [];
+
+    final indexMap = {
+      for (int i = 0; i < healthy.length; i++) healthy[i]: i,
+    };
+    healthy.sort((a, b) {
+      final la = _instanceLatencyMs[a] ?? 800;
+      final lb = _instanceLatencyMs[b] ?? 800;
+      final cmp = la.compareTo(lb);
+      if (cmp != 0) return cmp;
+      return (indexMap[a] ?? 0).compareTo(indexMap[b] ?? 0);
+    });
+    return healthy;
+  }
+
+  /// Returns healthy instances ranked by availability and observed latency.
+  /// Demoted instances (failures or slow responses > 2500ms) are skipped during cooldown.
+  /// If all instances are in cooldown, returns instances sorted by earliest cooldown expiry.
+  static List<String> getHealthyInstances() {
+    final healthy = getAvailableHealthyInstances();
     if (healthy.isNotEmpty) {
-      final indexMap = {
-        for (int i = 0; i < healthy.length; i++) healthy[i]: i,
-      };
-      healthy.sort((a, b) {
-        final la = _instanceLatencyMs[a] ?? 800;
-        final lb = _instanceLatencyMs[b] ?? 800;
-        final cmp = la.compareTo(lb);
-        if (cmp != 0) return cmp;
-        return (indexMap[a] ?? 0).compareTo(indexMap[b] ?? 0);
-      });
       return healthy;
     }
 
@@ -682,7 +691,7 @@ class StreamResolverService {
 
   /// Quick 2s probe for non-googlevideo or non-expire URLs verifying HTTP 200/206
   /// and content-type starting with 'audio/'. Rejects HTML/403/500 immediately.
-  static Future<bool> _probeAudioUrl(
+  static Future<({bool ok, int? statusCode})> _probeAudioUrl(
     String url, {
     http.Client? client,
     Duration timeout = const Duration(seconds: 2),
@@ -707,10 +716,10 @@ class StreamResolverService {
           tag: 'StreamResolver',
         );
       }
-      return isSuccess;
+      return (ok: isSuccess, statusCode: statusCode);
     } catch (e) {
       LogService.warning('Audio probe error for $url: $e', tag: 'StreamResolver');
-      return false;
+      return (ok: false, statusCode: null);
     }
   }
 
@@ -718,11 +727,13 @@ class StreamResolverService {
   static Future<String?> _tryInnerTubeFastPath(
     String videoId, {
     String quality = 'High',
+    bool isSpeculative = false,
     http.Client? client,
   }) async {
     final res = await _tryInnerTubeFastPathWithMeta(
       videoId,
       quality: quality,
+      isSpeculative: isSpeculative,
       client: client,
     );
     return res?.url;
@@ -732,6 +743,7 @@ class StreamResolverService {
     String videoId, {
     String quality = 'High',
     bool preferM4a = false,
+    bool isSpeculative = false,
     http.Client? client,
   }) async {
     try {
@@ -766,9 +778,14 @@ class StreamResolverService {
       );
 
       if (isOutdated) {
-        debugPrint('InnerTube Fast Path: Outdated/rejected client version detected. Tripping anti-bot shield...');
+        debugPrint('InnerTube Fast Path: Outdated/rejected client version detected. Bypassing stream fast-path...');
         LogService.warning('InnerTube Fast Path: Outdated client version rejected for $videoId', tag: 'StreamResolver');
-        AntiBotService.tripOnBotDetected('Outdated client version rejected by YouTube');
+        AntiBotService.tripStreamBotDetected(
+          'Outdated client version rejected by YouTube',
+          cooldown: isSpeculative
+              ? AntiBotService.speculativeStreamCooldown
+              : AntiBotService.botDetectedCooldown,
+        );
         return null;
       }
 
@@ -819,14 +836,24 @@ class StreamResolverService {
             }
           }
         } else {
-          debugPrint('InnerTube Fast Path: Bot-check / login required ($playability). Tripping anti-bot shield & safe fallback...');
+          debugPrint('InnerTube Fast Path: Player playability ($playability) for $videoId. Routing stream via fallback...');
           LogService.warning('InnerTube Fast Path: Bot-check / playability ($playability) for $videoId', tag: 'StreamResolver');
-          AntiBotService.tripOnBotDetected(playability ?? 'STATUS_NOT_OK');
+          AntiBotService.tripStreamBotDetected(
+            playability ?? 'STATUS_NOT_OK',
+            cooldown: isSpeculative
+                ? AntiBotService.speculativeStreamCooldown
+                : AntiBotService.botDetectedCooldown,
+          );
         }
       } else if (res.statusCode == 429) {
-        debugPrint('InnerTube Fast Path: HTTP 429 rate limit. Tripping anti-bot shield...');
+        debugPrint('InnerTube Fast Path: HTTP 429 rate limit. Bypassing stream fast-path...');
         LogService.warning('InnerTube Fast Path: HTTP 429 rate limit for $videoId', tag: 'StreamResolver');
-        AntiBotService.tripOnBotDetected('HTTP 429');
+        AntiBotService.tripStreamBotDetected(
+          'Player HTTP 429',
+          cooldown: isSpeculative
+              ? AntiBotService.speculativeStreamCooldown
+              : AntiBotService.botDetectedCooldown,
+        );
       } else {
         LogService.warning('InnerTube Fast Path: HTTP ${res.statusCode} for $videoId', tag: 'StreamResolver');
       }
@@ -975,14 +1002,44 @@ class StreamResolverService {
         ...sortedProxy,
       ];
 
+      final failedHosts = <String>{};
+      bool googleVideoIpBound = false;
+      int totalProbes = 0;
+
+      bool shouldSkipProbe(String streamUrl) {
+        if (totalProbes >= 4) return true;
+        final parsed = Uri.tryParse(streamUrl);
+        final host = parsed?.host.toLowerCase() ?? '';
+        if (googleVideoIpBound && host.contains('googlevideo.com')) return true;
+        if (host.isNotEmpty && failedHosts.contains(host)) return true;
+        return false;
+      }
+
+      void recordProbeFailure(String streamUrl, int? statusCode) {
+        final parsed = Uri.tryParse(streamUrl);
+        final host = parsed?.host.toLowerCase() ?? '';
+        if (statusCode == 403 || statusCode == 401 || statusCode == 410 ||
+            statusCode == 404 || (statusCode != null && statusCode >= 500)) {
+          if (host.contains('googlevideo.com') &&
+              (statusCode == 403 || statusCode == 401 || statusCode == 410)) {
+            googleVideoIpBound = true;
+          }
+          if (host.isNotEmpty) {
+            failedHosts.add(host);
+          }
+        }
+      }
+
       for (final candidate in allCandidates) {
         if (isCancelled?.call() == true) return null;
         final streamUrl = candidate['url'] as String;
-        // Probe EVERY CompanionProxy candidate URL (including googlevideo.com links that may be IP-bound/SABR 503/403)
-        // with the 2s Range: bytes=0-0 check before returning it.
-        final isValid = await _probeAudioUrl(streamUrl, client: httpClient);
+        if (shouldSkipProbe(streamUrl)) continue;
+        // Probe CompanionProxy candidate URLs, short-circuiting immediately when
+        // a host or IP-bound googlevideo group returns 403/4xx/5xx.
+        totalProbes++;
+        final probe = await _probeAudioUrl(streamUrl, client: httpClient);
         if (isCancelled?.call() == true) return null;
-        if (isValid) {
+        if (probe.ok) {
           final totalElapsed = stopwatch.elapsed;
           final effectiveElapsed =
               streamUrl.startsWith(instance) ? totalElapsed : apiElapsed;
@@ -1000,6 +1057,8 @@ class StreamResolverService {
             bitrateBps: candidate['bitrate'] as int,
             itag: itag > 0 ? itag : null,
           );
+        } else {
+          recordProbeFailure(streamUrl, probe.statusCode);
         }
       }
 
@@ -1012,9 +1071,11 @@ class StreamResolverService {
             final resolvedUrl = streamUrl.startsWith('http')
                 ? streamUrl
                 : Uri.parse(instance).resolve(streamUrl).toString();
-            final isValid = await _probeAudioUrl(resolvedUrl, client: httpClient);
+            if (shouldSkipProbe(resolvedUrl)) continue;
+            totalProbes++;
+            final probe = await _probeAudioUrl(resolvedUrl, client: httpClient);
             if (isCancelled?.call() == true) return null;
-            if (isValid) {
+            if (probe.ok) {
               final totalElapsed = stopwatch.elapsed;
               final effectiveElapsed =
                   resolvedUrl.startsWith(instance) ? totalElapsed : apiElapsed;
@@ -1026,6 +1087,8 @@ class StreamResolverService {
                 mimeType: fmt.mimeType,
                 extension: fmt.extension,
               );
+            } else {
+              recordProbeFailure(resolvedUrl, probe.statusCode);
             }
           }
         }
@@ -1293,8 +1356,8 @@ class StreamResolverService {
       if (fallbacksLaunched || completer.isCompleted) return;
       fallbacksLaunched = true;
 
-      // Racer 1: Direct InnerTube fast path (if safe mode inactive)
-      if (!AntiBotService.isSafeModeActive) {
+      // Racer 1: Direct InnerTube fast path (if stream safe mode inactive)
+      if (!AntiBotService.isStreamSafeModeActive) {
         fallbackActive++;
         _tryInnerTubeFastPath(videoId, quality: quality, client: client).then((url) {
           if (isCancelled()) {
@@ -1462,8 +1525,13 @@ class StreamResolverService {
       }
     }
 
-    if (!AntiBotService.isSafeModeActive) {
-      _tryInnerTubeFastPath(videoId, quality: quality, client: client)
+    if (!AntiBotService.isStreamSafeModeActive) {
+      _tryInnerTubeFastPath(
+        videoId,
+        quality: quality,
+        isSpeculative: true,
+        client: client,
+      )
           .then((u) => handleWinner(u, 'InnerTube'))
           .catchError((_) => handleWinner(null, 'InnerTube'));
     } else {
@@ -1680,7 +1748,7 @@ class StreamResolverService {
     } catch (_) {}
 
     // 2. InnerTube player fast path preferring M4A
-    if (!AntiBotService.isSafeModeActive) {
+    if (!AntiBotService.isStreamSafeModeActive) {
       final innertube = await _tryInnerTubeFastPathWithMeta(
         videoId,
         quality: 'High',

@@ -7,6 +7,9 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -461,6 +464,61 @@ object LocalAudioHandler {
         }
     }
 
+    private val genericFolderAlbums = setOf(
+        "",
+        "<unknown>",
+        "unknown",
+        "melody",
+        "music",
+        "download",
+        "downloads",
+        "audio",
+        "recordings"
+    )
+
+    fun extractEmbeddedArtwork(context: Context, uriString: String, maxSizePx: Int = 512): Bitmap? {
+        if (uriString.isBlank()) return null
+        val retriever = MediaMetadataRetriever()
+        return try {
+            val uri = Uri.parse(uriString)
+            if (uri.scheme == "file" && !uri.path.isNullOrEmpty()) {
+                retriever.setDataSource(uri.path)
+            } else {
+                retriever.setDataSource(context, uri)
+            }
+            val bytes = retriever.embeddedPicture ?: return null
+            if (bytes.isEmpty()) return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sampleSize = 1
+            while (bounds.outWidth / sampleSize > maxSizePx || bounds.outHeight / sampleSize > maxSizePx) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+        } catch (_: Exception) {
+            null
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {}
+        }
+    }
+
+    private data class RawScannedAudioRow(
+        val id: Long,
+        val contentUri: String,
+        val title: String,
+        val artist: String,
+        val album: String?,
+        val durationMs: Long,
+        val dateAdded: Long,
+        val relPath: String,
+        val displayName: String,
+        val isMelodyDownload: Boolean,
+        val albumId: Long
+    )
+
     private fun scanMediaStoreAudio(
         context: Context,
         melodyOnly: Boolean
@@ -470,7 +528,8 @@ object LocalAudioHandler {
         }
 
         val resolver = context.contentResolver
-        val tracks = mutableListOf<Map<String, Any?>>()
+        val rawRows = mutableListOf<RawScannedAudioRow>()
+        val albumIdCounts = mutableMapOf<Long, Int>()
 
         val projection = mutableListOf(
             MediaStore.Audio.Media._ID,
@@ -572,31 +631,58 @@ object LocalAudioHandler {
                 val isMelodyDownload = normalizedPath.contains("music/melody")
 
                 val albumId = if (albumIdIdx >= 0) cursor.getLong(albumIdIdx) else -1L
-                val albumArtUri = if (albumId > 0L) {
-                    ContentUris.withAppendedId(
-                        Uri.parse("content://media/external/audio/albumart"),
-                        albumId
-                    ).toString()
-                } else {
-                    null
+                if (albumId > 0L) {
+                    albumIdCounts[albumId] = (albumIdCounts[albumId] ?: 0) + 1
                 }
 
-                tracks.add(
-                    mapOf(
-                        "id" to id.toString(),
-                        "contentUri" to contentUri,
-                        "title" to title,
-                        "artist" to artist,
-                        "album" to album,
-                        "durationMs" to durationMs,
-                        "dateAdded" to dateAdded,
-                        "relativePath" to relPath,
-                        "displayName" to (rawDisplayName ?: ""),
-                        "isMelodyDownload" to isMelodyDownload,
-                        "albumArtUri" to albumArtUri
+                rawRows.add(
+                    RawScannedAudioRow(
+                        id = id,
+                        contentUri = contentUri,
+                        title = title,
+                        artist = artist,
+                        album = album,
+                        durationMs = durationMs,
+                        dateAdded = dateAdded,
+                        relPath = relPath,
+                        displayName = rawDisplayName ?: "",
+                        isMelodyDownload = isMelodyDownload,
+                        albumId = albumId
                     )
                 )
             }
+        }
+
+        val tracks = rawRows.map { row ->
+            val sharedCount = if (row.albumId > 0L) (albumIdCounts[row.albumId] ?: 0) else 0
+            val albumLower = row.album?.trim()?.lowercase(Locale.ROOT) ?: ""
+            val isGenericFolderAlbum = genericFolderAlbums.contains(albumLower)
+            val allowMediaStoreAlbumArt = !row.isMelodyDownload &&
+                row.albumId > 0L &&
+                (sharedCount <= 1 || !isGenericFolderAlbum)
+
+            val albumArtUri = if (allowMediaStoreAlbumArt) {
+                ContentUris.withAppendedId(
+                    Uri.parse("content://media/external/audio/albumart"),
+                    row.albumId
+                ).toString()
+            } else {
+                null
+            }
+
+            mapOf<String, Any?>(
+                "id" to row.id.toString(),
+                "contentUri" to row.contentUri,
+                "title" to row.title,
+                "artist" to row.artist,
+                "album" to row.album,
+                "durationMs" to row.durationMs,
+                "dateAdded" to row.dateAdded,
+                "relativePath" to row.relPath,
+                "displayName" to row.displayName,
+                "isMelodyDownload" to row.isMelodyDownload,
+                "albumArtUri" to albumArtUri
+            )
         }
 
         return tracks
