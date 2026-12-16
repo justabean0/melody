@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import '../../providers/theme_provider.dart';
+import '../../services/anti_bot_service.dart';
 import '../../services/audio_cache_service.dart';
 import '../../services/audio_service.dart';
 import '../../services/battery_service.dart';
@@ -269,6 +270,7 @@ class _SettingsScreenState extends State<SettingsScreen>
           TextButton(
             onPressed: () {
               InnerTubeVersionManager.reset();
+              AntiBotService.clearStreamSafeModeIfOutdated();
               Navigator.pop(ctx);
               setState(() {});
               ScaffoldMessenger.of(context).showSnackBar(

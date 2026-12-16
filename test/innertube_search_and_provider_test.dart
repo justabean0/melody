@@ -641,7 +641,16 @@ void main() {
       expect(provider.isLoading, isFalse);
     });
 
-    test('onQueryChanged drops late suggestions when query changes rapidly', () async {
+    test('onQueryChanged drops late suggestions when query changes rapidly and never triggers search', () async {
+      int searchCalls = 0;
+      InnerTubeService.clientOverride = MockClient((request) async {
+        if (request.url.path.endsWith('/youtubei/v1/search')) {
+          searchCalls++;
+          return http.Response('{"contents":{}}', 200);
+        }
+        return http.Response('{"contents":[]}', 200);
+      });
+
       final provider = SearchProvider();
       addTearDown(provider.dispose);
 
@@ -649,10 +658,12 @@ void main() {
       provider.onQueryChanged('first');
       provider.onQueryChanged('second');
 
-      // Allow any async debounces/completions to settle
-      await Future.delayed(const Duration(milliseconds: 350));
-      // query should reflect latest
+      // Allow any async completions to settle
+      await Future.delayed(const Duration(milliseconds: 1350));
+      // query should reflect latest and never auto-search
       expect(provider.query, equals('second'));
+      expect(provider.hasSearched, isFalse);
+      expect(searchCalls, equals(0));
     });
   });
 

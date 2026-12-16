@@ -645,9 +645,10 @@ void main() {
 
   group('Bug 2C: SearchProvider Typing & Backspacing Burst Prevention', () {
     test(
-      'Rapid typing and backspacing ("uaka" -> "uska" -> "usk" -> "us" -> "uska" -> "uska hi" -> "uska hi bana") fires at most 1 search and never trips AntiBot',
+      'Typing and backspacing only fetch suggestions, never auto-trigger /search or trip AntiBot',
       () async {
         final searchedQueries = <String>[];
+        final suggestionQueries = <String>[];
         InnerTubeService.clientOverride = MockClient((request) async {
           if (request.url.path.endsWith('/youtubei/v1/search')) {
             final body = jsonDecode(request.body) as Map<String, dynamic>;
@@ -658,14 +659,16 @@ void main() {
               headers: {'content-type': 'application/json'},
             );
           }
+          if (request.url.path.endsWith('/music/get_search_suggestions')) {
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            suggestionQueries.add(body['input']?.toString() ?? '');
+          }
           return http.Response('{"contents":[]}', 200);
         });
 
         final provider = SearchProvider();
         addTearDown(provider.dispose);
 
-        // Simulate realistic typo + backspace + refine over several seconds with ~650ms pauses
-        // (Previously 450ms debounce fired on every single pause!)
         final edits = [
           'uaka',
           'uska',
@@ -677,22 +680,25 @@ void main() {
         ];
         for (final edit in edits) {
           provider.onQueryChanged(edit);
-          await Future<void>.delayed(const Duration(milliseconds: 650));
+          await Future<void>.delayed(const Duration(milliseconds: 250));
         }
 
-        // Before the new debounce settles, nothing should have fired yet
+        // Wait past legacy 1.2s debounce window — typing must NEVER auto-submit /search
+        await Future<void>.delayed(const Duration(milliseconds: 1400));
         expect(searchedQueries, isEmpty);
-
-        // Also test explicit backspace pause > debounce: backspacing "uska" -> "usk" -> "us"
-        // must NOT trigger live search even after waiting!
-        await Future<void>.delayed(const Duration(milliseconds: 700));
-        expect(searchedQueries, equals(['uska hi bana']));
+        expect(provider.hasSearched, isFalse);
+        expect(suggestionQueries, isNotEmpty);
         expect(AntiBotService.isSearchSafeModeActive, isFalse);
 
-        // Now backspace from "uska hi bana" -> "uska hi" and wait past debounce:
-        // shrinking via backspace while editing must NOT trigger a search!
+        // Explicit submit runs /search once
+        await provider.performSearch('uska hi bana');
+        expect(searchedQueries, equals(['uska hi bana']));
+        expect(provider.hasSearched, isTrue);
+
+        // Backspacing while editing resets back to suggestions without firing /search
         provider.onQueryChanged('uska hi');
         await Future<void>.delayed(const Duration(milliseconds: 1400));
+        expect(provider.hasSearched, isFalse);
         expect(searchedQueries, equals(['uska hi bana']));
       },
     );

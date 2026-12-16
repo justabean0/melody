@@ -3,12 +3,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:melody/services/anti_bot_service.dart';
+import 'package:melody/services/innertube_version_manager.dart';
 import 'package:melody/services/native_extractor_service.dart';
 import 'package:melody/services/stream_resolver_service.dart';
 
 void main() {
   setUp(() {
     AntiBotService.reset();
+    InnerTubeVersionManager.reset();
     StreamResolverService.clearCache();
     StreamResolverService.resetInstancesForTesting();
     StreamResolverService.clientOverride = null;
@@ -478,6 +480,80 @@ void main() {
       await Future.delayed(const Duration(milliseconds: 80));
       expect(fastUrl, contains('id=fast_newpipe'));
       expect(fallbackHttpCalls, equals(0));
+    });
+
+    test('HTTP 400 on /player rotates immediately and retries once without tripping AntiBot or Outdated Warning', () async {
+      StreamResolverService.newPipeHedgeDelay = Duration.zero;
+      StreamResolverService.fallbackHedgeDelay = Duration.zero;
+      NativeExtractorService.testResolver = (_) async => null;
+
+      final requestedClients = <String>[];
+      final mockClient = MockClient((request) async {
+        if (request.url.toString().contains('youtubei/v1/player')) {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          final clientName = body['context']?['client']?['clientName'] as String? ?? '';
+          requestedClients.add(clientName);
+          if (clientName == 'ANDROID_VR') {
+            return http.Response('{"error":{"code":400}}', 400);
+          }
+          return http.Response(
+            jsonEncode({
+              'playabilityStatus': {'status': 'OK'},
+              'streamingData': {
+                'adaptiveFormats': [
+                  {
+                    'mimeType': 'audio/mp4; codecs="mp4a.40.2"',
+                    'bitrate': 128000,
+                    'url': 'https://rr2.googlevideo.com/videoplayback?id=rotated_ok',
+                  }
+                ]
+              }
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response('{}', 404);
+      });
+
+      final url = await StreamResolverService.resolveAudioStreamUrl(
+        'rotate_400_vid',
+        client: mockClient,
+      );
+
+      expect(url, contains('id=rotated_ok'));
+      expect(requestedClients, equals(['ANDROID_VR', 'ANDROID_MUSIC']));
+      expect(InnerTubeVersionManager.isOutdatedWarningActive, isFalse);
+      expect(AntiBotService.isStreamSafeModeActive, isFalse);
+      expect(InnerTubeVersionManager.currentProfile.clientName, equals('ANDROID_MUSIC'));
+    });
+
+    test('Exhausting all /player profiles with HTTP 400 activates Outdated Warning and Stream Safe Mode', () async {
+      StreamResolverService.newPipeHedgeDelay = Duration.zero;
+      StreamResolverService.fallbackHedgeDelay = Duration.zero;
+      NativeExtractorService.testResolver = (_) async => null;
+
+      final mockClient = MockClient((request) async {
+        if (request.url.toString().contains('youtubei/v1/player')) {
+          return http.Response('{"error":{"code":400}}', 400);
+        }
+        return http.Response('{}', 404);
+      });
+
+      // Each resolution retries once (2 profiles per call), so 2 calls exhaust all 4 profiles
+      for (int i = 0; i < 2; i++) {
+        await expectLater(
+          () => StreamResolverService.resolveAudioStreamUrl(
+            'all_400_vid_$i',
+            client: mockClient,
+          ),
+          throwsA(isA<Exception>()),
+        );
+      }
+
+      expect(InnerTubeVersionManager.hasAvailableProfile, isFalse);
+      expect(InnerTubeVersionManager.isOutdatedWarningActive, isTrue);
+      expect(AntiBotService.isStreamSafeModeActive, isTrue);
     });
   });
 }

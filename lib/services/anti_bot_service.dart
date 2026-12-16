@@ -230,6 +230,15 @@ class AntiBotService {
     list.removeWhere((t) => now.difference(t) > maxAge);
   }
 
+  /// Clears stream fast-path Safe Mode when InnerTube profiles are manually reset.
+  static void clearStreamSafeModeIfOutdated() {
+    if (_streamActiveReason != null &&
+        _streamActiveReason!.contains('Outdated client')) {
+      _streamSafeModeUntil = null;
+      _streamActiveReason = null;
+    }
+  }
+
   /// Resets circuit breaker state (for testing or manual cache clearing)
   static void reset() {
     _searchTimestamps.clear();

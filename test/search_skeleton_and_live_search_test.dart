@@ -224,11 +224,12 @@ void main() {
     );
   });
 
-  group('Debounced Live Search', () {
+  group('Submit-Only Search & Suggestions', () {
     testWidgets(
-      'SearchProvider debounces rapid typing, skips history for live queries, and submits immediately on Enter',
+      'Typing fetches suggestions without triggering performSearch, while tapping suggestion, history, or keyboard submit triggers performSearch',
       (tester) async {
         final searchedQueries = <String>[];
+        final suggestionQueries = <String>[];
         InnerTubeService.clientOverride = MockClient((request) async {
           if (request.url.path.endsWith('/youtubei/v1/search')) {
             final body = jsonDecode(request.body) as Map<String, dynamic>;
@@ -239,12 +240,38 @@ void main() {
               headers: {'content-type': 'application/json; charset=utf-8'},
             );
           }
+          if (request.url.path.endsWith('/music/get_search_suggestions')) {
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            final input = body['input']?.toString() ?? '';
+            suggestionQueries.add(input);
+            return http.Response(
+              jsonEncode({
+                'contents': [
+                  {
+                    'searchSuggestionsSectionRenderer': {
+                      'contents': [
+                        {
+                          'searchSuggestionRenderer': {
+                            'suggestion': {
+                              'runs': [
+                                {'text': '$input song'}
+                              ]
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
           return http.Response('{"contents":[]}', 200);
         });
 
-        final searchProvider = SearchProvider(
-          liveSearchDebounce: const Duration(milliseconds: 400),
-        );
+        final searchProvider = SearchProvider();
         addTearDown(searchProvider.dispose);
 
         await tester.pumpWidget(
@@ -258,49 +285,81 @@ void main() {
           ),
         );
 
-        // Single character does not trigger live search
+        final searchBar = tester.widget<SearchBar>(find.byType(SearchBar));
+        expect(searchBar.textInputAction, TextInputAction.search);
+
+        // Typing never triggers performSearch automatically, even past 1.5s
         await tester.enterText(find.byType(SearchBar), 'k');
-        await tester.pump(const Duration(milliseconds: 500));
-        expect(searchedQueries, isEmpty);
-
-        // Rapid typing cancels previous timer and only searches latest query after debounce
-        await tester.enterText(find.byType(SearchBar), 'ke');
-        await tester.pump(const Duration(milliseconds: 200));
-        expect(searchedQueries, isEmpty);
-
-        await tester.enterText(find.byType(SearchBar), 'kesariya');
-        await tester.pump(const Duration(milliseconds: 250));
-        expect(searchedQueries, isEmpty);
-
-        await tester.pump(const Duration(milliseconds: 200));
-        await tester.pumpAndSettle();
-        expect(searchedQueries, ['kesariya']);
-        expect(DatabaseService.getSearchHistory(), isEmpty);
-
-        // Typing a new query resets hasSearched back to suggestions/history view until debounce fires
-        await tester.enterText(find.byType(SearchBar), 'tum hi ho');
         await tester.pump();
+        await tester.enterText(find.byType(SearchBar), 'ke');
+        await tester.pump();
+        await tester.enterText(find.byType(SearchBar), 'kesariya');
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 1600));
+
+        expect(searchedQueries, isEmpty);
+        expect(searchProvider.hasSearched, isFalse);
+        expect(suggestionQueries, contains('kesariya'));
+        expect(find.text('kesariya song'), findsOneWidget);
+
+        // Switching filter chips in unsubmitted suggestion state must NOT trigger search
+        await tester.tap(find.text('Songs'));
+        await tester.pumpAndSettle();
+        expect(searchProvider.filter, SearchFilter.songs);
+        expect(searchedQueries, isEmpty);
         expect(searchProvider.hasSearched, isFalse);
 
-        // Explicit submit cancels debounce timer, searches immediately, and records history
+        // Tapping trailing north_west arrow populates field & refreshes suggestions without searching
+        await tester.tap(find.byIcon(Icons.north_west).first);
+        await tester.pumpAndSettle();
+        expect(searchedQueries, isEmpty);
+        expect(searchProvider.hasSearched, isFalse);
+        expect(find.text('kesariya song song'), findsOneWidget);
+
+        // Tapping a suggestion row populates field and submits search
+        await tester.tap(find.text('kesariya song song'));
+        await tester.pumpAndSettle();
+        expect(searchedQueries, ['kesariya song song']);
+        expect(searchProvider.hasSearched, isTrue);
+        expect(DatabaseService.getSearchHistory(), ['kesariya song song']);
+
+        // Switching filter chip AFTER submit triggers search with the new filter
+        await tester.tap(find.text('All'));
+        await tester.pumpAndSettle();
+        expect(searchedQueries, ['kesariya song song', 'kesariya song song']);
+
+        // Editing query switches back to suggestions view and clears previous results without searching
+        await tester.enterText(find.byType(SearchBar), 'tum hi ho');
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 1600));
+        expect(searchProvider.hasSearched, isFalse);
+        expect(searchProvider.results.isEmpty, isTrue);
+        expect(searchedQueries.length, 2);
+
+        // Keyboard submit runs performSearch immediately and records history
         await tester.testTextInput.receiveAction(TextInputAction.search);
         await tester.pumpAndSettle();
-        expect(searchedQueries, ['kesariya', 'tum hi ho']);
-        expect(DatabaseService.getSearchHistory(), ['tum hi ho']);
+        expect(searchedQueries, ['kesariya song song', 'kesariya song song', 'tum hi ho']);
+        expect(DatabaseService.getSearchHistory(), ['tum hi ho', 'kesariya song song']);
 
-        // Ensure no extra debounced call fires later
-        await tester.pump(const Duration(milliseconds: 500));
-        expect(searchedQueries, ['kesariya', 'tum hi ho']);
-
-        // Trailing whitespace on already-searched query keeps results intact without re-searching
+        // Trailing whitespace on already-submitted query keeps results intact without re-searching
         await tester.enterText(find.byType(SearchBar), 'tum hi ho ');
         await tester.pump(const Duration(milliseconds: 500));
         expect(searchProvider.hasSearched, isTrue);
-        expect(searchedQueries, ['kesariya', 'tum hi ho']);
+        expect(searchedQueries.length, 3);
 
-        // Switching filter resets stuck loading state when no search follows
-        searchProvider.setFilter(SearchFilter.songs);
-        expect(searchProvider.isLoading, isFalse);
+        // Clearing search shows history; tapping a history item submits search
+        await tester.tap(find.byIcon(Icons.close_rounded));
+        await tester.pumpAndSettle();
+        expect(searchProvider.hasSearched, isFalse);
+        await tester.tap(find.text('kesariya song song'));
+        await tester.pumpAndSettle();
+        expect(searchedQueries, [
+          'kesariya song song',
+          'kesariya song song',
+          'tum hi ho',
+          'kesariya song song',
+        ]);
       },
     );
   });

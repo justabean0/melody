@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'package:flutter/material.dart';
 import '../models/search_result.dart';
 import '../services/database_service.dart';
@@ -6,11 +5,6 @@ import '../services/innertube_service.dart';
 import '../services/log_service.dart';
 
 class SearchProvider extends ChangeNotifier {
-  static const Duration defaultLiveSearchDebounce = Duration(milliseconds: 1200);
-
-  final Duration liveSearchDebounce;
-  Timer? _liveSearchTimer;
-
   int _searchRequestToken = 0;
   int get searchRequestToken => _searchRequestToken;
 
@@ -39,17 +33,13 @@ class SearchProvider extends ChangeNotifier {
   String? _inflightSearchKey;
   Future<SearchResult>? _inflightSearchFuture;
 
-  SearchProvider({
-    this.liveSearchDebounce = defaultLiveSearchDebounce,
-  }) {
+  SearchProvider() {
     _loadHistory();
   }
 
   @override
   void dispose() {
     _isDisposed = true;
-    _liveSearchTimer?.cancel();
-    _liveSearchTimer = null;
     _inflightSearchKey = null;
     _inflightSearchFuture = null;
     _searchRequestToken++;
@@ -67,7 +57,6 @@ class SearchProvider extends ChangeNotifier {
   }
 
   void setFilter(SearchFilter f) {
-    _liveSearchTimer?.cancel();
     _filter = f;
     _isLoading = false;
     _inflightSearchKey = null;
@@ -76,9 +65,8 @@ class SearchProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  void onQueryChanged(String text) async {
+  Future<void> onQueryChanged(String text) async {
     final previousClean = _query.trim();
-    _liveSearchTimer?.cancel();
     _query = text;
     final token = ++_searchRequestToken;
     final clean = text.trim();
@@ -97,20 +85,13 @@ class SearchProvider extends ChangeNotifier {
       return;
     }
 
-    if (_hasSearched || _isLoading) {
+    if (_hasSearched || _isLoading || !_results.isEmpty) {
       _hasSearched = false;
       _isLoading = false;
+      _results = const SearchResult();
       _inflightSearchKey = null;
       _inflightSearchFuture = null;
       notifyListeners();
-    }
-
-    final isDeleting = clean.length < previousClean.length;
-    if (!isDeleting && clean.length >= 3) {
-      _liveSearchTimer = Timer(liveSearchDebounce, () {
-        if (_isDisposed || token != _searchRequestToken) return;
-        unawaited(performSearch(clean, recordHistory: false));
-      });
     }
 
     final list = await InnerTubeService.getSearchSuggestions(text);
@@ -127,7 +108,6 @@ class SearchProvider extends ChangeNotifier {
     String query, {
     bool recordHistory = true,
   }) async {
-    _liveSearchTimer?.cancel();
     final clean = query.trim();
     if (clean.isEmpty) return;
 
@@ -199,8 +179,6 @@ class SearchProvider extends ChangeNotifier {
   }
 
   void clear() {
-    _liveSearchTimer?.cancel();
-    _liveSearchTimer = null;
     _searchRequestToken++;
     _query = '';
     _suggestions = [];

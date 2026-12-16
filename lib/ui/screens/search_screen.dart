@@ -33,9 +33,13 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   void _submitSearch(SearchProvider search, String query) {
-    FocusManager.instance.primaryFocus?.unfocus();
-    _controller.text = query;
-    _controller.selection = TextSelection.collapsed(offset: query.length);
+    FocusScope.of(context).unfocus();
+    if (query.trim().isEmpty) return;
+    if (_controller.text != query) {
+      _controller.text = query;
+      _controller.selection = TextSelection.collapsed(offset: query.length);
+    }
+    setState(() {});
     search.performSearch(query);
   }
 
@@ -94,6 +98,7 @@ class _SearchScreenState extends State<SearchScreen> {
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
               child: SearchBar(
                 controller: _controller,
+                textInputAction: TextInputAction.search,
                 elevation: const WidgetStatePropertyAll(0),
                 backgroundColor:
                     WidgetStatePropertyAll(colorScheme.surfaceContainerHigh),
@@ -190,8 +195,11 @@ class _SearchScreenState extends State<SearchScreen> {
                         materialTapTargetSize: MaterialTapTargetSize.padded,
                         onSelected: (_) {
                           if (search.filter == f) return;
+                          final wasSubmitted = search.hasSearched &&
+                              _controller.text.trim().isNotEmpty &&
+                              _controller.text.trim() == search.query.trim();
                           search.setFilter(f);
-                          if (_controller.text.trim().isNotEmpty) {
+                          if (wasSubmitted) {
                             search.performSearch(
                               _controller.text,
                               recordHistory: false,
@@ -385,6 +393,7 @@ class _SearchScreenState extends State<SearchScreen> {
                     _controller.text = suggestion;
                     _controller.selection =
                         TextSelection.collapsed(offset: suggestion.length);
+                    setState(() {});
                     search.onQueryChanged(suggestion);
                   },
                 ),

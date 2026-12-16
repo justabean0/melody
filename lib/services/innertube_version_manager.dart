@@ -37,13 +37,8 @@ class InnerTubeClientProfile {
 class InnerTubeVersionManager {
   static final http.Client _httpClient = http.Client();
 
-  /// Default pool of client profiles (ordered by modern stability)
+  /// Default pool of client profiles (ordered by playback stability)
   static final List<InnerTubeClientProfile> _profiles = [
-    const InnerTubeClientProfile(
-      clientName: 'VISIONOS',
-      clientVersion: '0.1',
-      userAgent: 'Mozilla/5.0 (VisionOS; Mobile) AppleWebKit/605.1.15',
-    ),
     const InnerTubeClientProfile(
       clientName: 'ANDROID_VR',
       clientVersion: '1.56.21',
@@ -51,16 +46,22 @@ class InnerTubeVersionManager {
           'com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12; en_US) gzip',
     ),
     const InnerTubeClientProfile(
-      clientName: 'WEB_REMIX',
-      clientVersion: '1.20241001.01.00',
+      clientName: 'ANDROID_MUSIC',
+      clientVersion: '8.12.53',
       userAgent:
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36',
+          'com.google.android.apps.youtube.music/8.12.53 (Linux; U; Android 14; en_US) gzip',
     ),
     const InnerTubeClientProfile(
-      clientName: 'ANDROID_MUSIC',
-      clientVersion: '7.02.51',
+      clientName: 'IOS',
+      clientVersion: '20.10.4',
       userAgent:
-          'com.google.android.apps.youtube.music/7.02.51 (Linux; U; Android 14; en_US) gzip',
+          'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+    ),
+    const InnerTubeClientProfile(
+      clientName: 'WEB_REMIX',
+      clientVersion: '1.20261116.01.00',
+      userAgent:
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36',
     ),
   ];
 
@@ -75,6 +76,9 @@ class InnerTubeVersionManager {
       ValueNotifier<bool>(false);
 
   static bool get isOutdatedWarningActive => _isOutdatedWarningActive;
+  static bool get hasOutdatedWarning => _isOutdatedWarningActive;
+  static bool get hasAvailableProfile =>
+      _profiles.any((p) => !_deprecatedProfiles.contains(p.key));
   static String? get outdatedReason => _outdatedReason;
   static DateTime? get lastOutdatedDetectedAt => _lastOutdatedDetectedAt;
 
@@ -104,9 +108,13 @@ class InnerTubeVersionManager {
     required int statusCode,
     Map<String, dynamic>? responseBody,
     String? rawBody,
+    InnerTubeClientProfile? profile,
   }) {
     if (statusCode == 400) {
-      _reportOutdated('HTTP 400 Bad Request (Invalid or deprecated client version)');
+      _reportOutdated(
+        'HTTP 400 Bad Request (Invalid or deprecated client version)',
+        profile: profile,
+      );
       return true;
     }
 
@@ -119,7 +127,10 @@ class InnerTubeVersionManager {
           lowerReason.contains('version is no longer supported') ||
           lowerReason.contains('update your app') ||
           lowerReason.contains('client_version_deprecated')) {
-        _reportOutdated('YouTube deprecation message: "$reason"');
+        _reportOutdated(
+          'YouTube deprecation message: "$reason"',
+          profile: profile,
+        );
         return true;
       }
     }
@@ -128,7 +139,10 @@ class InnerTubeVersionManager {
       final lower = rawBody.toLowerCase();
       if (lower.contains('invalid_client_version') ||
           lower.contains('client_version_deprecated')) {
-        _reportOutdated('YouTube rejected client version string');
+        _reportOutdated(
+          'YouTube rejected client version string',
+          profile: profile,
+        );
         return true;
       }
     }
@@ -136,23 +150,50 @@ class InnerTubeVersionManager {
     return false;
   }
 
-  /// Triggers outdated notification and rotates to next available client profile
-  static void _reportOutdated(String reason) {
-    final active = currentProfile;
+  /// Marks the rejected profile deprecated and rotates to the next healthy profile.
+  /// Only activates the user-facing outdated warning when all profiles are exhausted.
+  static void _reportOutdated(
+    String reason, {
+    InnerTubeClientProfile? profile,
+  }) {
+    final active = profile ?? currentProfile;
     _deprecatedProfiles.add(active.key);
+
+    final activeIndex = _profiles.indexWhere((p) => p.key == active.key);
+    final start = activeIndex >= 0 ? activeIndex : _currentIndex;
+    int? nextHealthyIndex;
+    for (int i = 1; i <= _profiles.length; i++) {
+      final idx = (start + i) % _profiles.length;
+      if (!_deprecatedProfiles.contains(_profiles[idx].key)) {
+        nextHealthyIndex = idx;
+        break;
+      }
+    }
+
+    if (nextHealthyIndex != null) {
+      if (_deprecatedProfiles.contains(_profiles[_currentIndex].key)) {
+        _currentIndex = nextHealthyIndex;
+      }
+      _isOutdatedWarningActive = false;
+      onOutdatedStatusChanged.value = false;
+      debugPrint(
+        '[InnerTubeVersionManager] Profile ${active.clientName} v${active.clientVersion} '
+        'rejected ($reason); rotated to ${_profiles[_currentIndex].clientName} '
+        'v${_profiles[_currentIndex].clientVersion}.',
+      );
+      return;
+    }
+
     _isOutdatedWarningActive = true;
     _outdatedReason = reason;
     _lastOutdatedDetectedAt = DateTime.now();
 
     debugPrint(
-      '⚠️ [InnerTubeVersionManager] OUTDATED CLIENT DETECTED!\n'
-      '   Profile: ${active.clientName} v${active.clientVersion}\n'
-      '   Reason: $reason\n'
-      '   Rotating to fallback profile...',
+      '⚠️ [InnerTubeVersionManager] ALL CLIENT PROFILES EXHAUSTED!\n'
+      '   Last Profile: ${active.clientName} v${active.clientVersion}\n'
+      '   Reason: $reason',
     );
 
-    // Advance to next profile
-    _currentIndex = (_currentIndex + 1) % _profiles.length;
     onOutdatedStatusChanged.value = true;
   }
 

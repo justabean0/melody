@@ -748,114 +748,143 @@ class StreamResolverService {
   }) async {
     try {
       final httpClient = client ?? clientOverride ?? _httpClient;
-      final profile = InnerTubeVersionManager.currentProfile;
       final url = Uri.parse('https://www.youtube.com/youtubei/v1/player');
-      final body = jsonEncode({
-        'context': {
-          'client': profile.toContextClient(),
-        },
-        'videoId': videoId,
-      });
 
-      final res = await httpClient.post(
-        url,
-        headers: {
-          'Content-Type': 'application/json',
-          'User-Agent': profile.userAgent,
-        },
-        body: body,
-      ).timeout(const Duration(milliseconds: 2500));
+      for (int attempt = 0; attempt < 2; attempt++) {
+        final profile = InnerTubeVersionManager.currentProfile;
+        final body = jsonEncode({
+          'context': {
+            'client': profile.toContextClient(),
+          },
+          'videoId': videoId,
+        });
 
-      Map<String, dynamic>? data;
-      try {
-        data = jsonDecode(res.body) as Map<String, dynamic>?;
-      } catch (_) {}
+        final res = await httpClient.post(
+          url,
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': profile.userAgent,
+          },
+          body: body,
+        ).timeout(const Duration(milliseconds: 2500));
 
-      final isOutdated = InnerTubeVersionManager.inspectResponseForOutdatedClient(
-        statusCode: res.statusCode,
-        responseBody: data,
-        rawBody: res.body,
-      );
+        Map<String, dynamic>? data;
+        try {
+          data = jsonDecode(res.body) as Map<String, dynamic>?;
+        } catch (_) {}
 
-      if (isOutdated) {
-        debugPrint('InnerTube Fast Path: Outdated/rejected client version detected. Bypassing stream fast-path...');
-        LogService.warning('InnerTube Fast Path: Outdated client version rejected for $videoId', tag: 'StreamResolver');
-        AntiBotService.tripStreamBotDetected(
-          'Outdated client version rejected by YouTube',
-          cooldown: isSpeculative
-              ? AntiBotService.speculativeStreamCooldown
-              : AntiBotService.botDetectedCooldown,
+        final isOutdated =
+            InnerTubeVersionManager.inspectResponseForOutdatedClient(
+          statusCode: res.statusCode,
+          responseBody: data,
+          rawBody: res.body,
+          profile: profile,
         );
-        return null;
-      }
 
-      if (res.statusCode == 200 && data != null) {
-        final playability = data['playabilityStatus']?['status'] as String?;
-        if (playability == 'OK') {
-          final streamingData = data['streamingData'] as Map<String, dynamic>?;
-          final formats = streamingData?['adaptiveFormats'] as List<dynamic>?;
-          if (formats != null && formats.isNotEmpty) {
-            final audioFormats = formats
-                .where((f) =>
-                    (f['mimeType'] as String? ?? '').startsWith('audio/') &&
-                    f['url'] != null &&
-                    !(f['url'] as String).contains('gcr='))
-                .toList();
-
-            if (audioFormats.isNotEmpty) {
-              final ordered = preferM4a
-                  ? orderStreamsPreferM4a<dynamic>(
-                      audioFormats,
-                      (f) => _parseBitrate(f['bitrate']),
-                      (f) => f['mimeType'] as String?,
-                      itagOf: (f) => _parseItag(f['itag']),
-                    )
-                  : orderStreamsByQuality<dynamic>(
-                      audioFormats,
-                      (f) => _parseBitrate(f['bitrate']),
-                      quality,
-                      itagOf: (f) => _parseItag(f['itag']),
-                    );
-              final picked = ordered.first;
-              final directUrl = picked['url'] as String;
-              final pickedItag = _parseItag(picked['itag']);
-              final fmt = normalizeDownloadFormat(
-                picked['mimeType'] as String?,
-                itag: pickedItag,
-              );
-              debugPrint(
-                'InnerTube Fast Path: SUCCESS for $videoId ($quality) in sub-second using ${profile.key}!',
-              );
-              return DownloadStreamSelection(
-                url: directUrl,
-                mimeType: fmt.mimeType,
-                extension: fmt.extension,
-                bitrateBps: _parseBitrate(picked['bitrate']),
-                itag: pickedItag > 0 ? pickedItag : null,
-              );
-            }
+        if (isOutdated) {
+          if (attempt == 0 && InnerTubeVersionManager.hasAvailableProfile) {
+            final next = InnerTubeVersionManager.currentProfile;
+            LogService.warning(
+              'InnerTube Fast Path: ${profile.key} rejected (HTTP ${res.statusCode}) for $videoId; '
+              'retrying with ${next.key}',
+              tag: 'StreamResolver',
+            );
+            continue;
           }
-        } else {
-          debugPrint('InnerTube Fast Path: Player playability ($playability) for $videoId. Routing stream via fallback...');
-          LogService.warning('InnerTube Fast Path: Bot-check / playability ($playability) for $videoId', tag: 'StreamResolver');
+
+          if (!InnerTubeVersionManager.hasAvailableProfile) {
+            debugPrint(
+              'InnerTube Fast Path: All client profiles exhausted/rejected. Bypassing stream fast-path...',
+            );
+            LogService.warning(
+              'InnerTube Fast Path: All client profiles rejected for $videoId',
+              tag: 'StreamResolver',
+            );
+            AntiBotService.tripStreamBotDetected(
+              'Outdated client version rejected by YouTube',
+              cooldown: isSpeculative
+                  ? AntiBotService.speculativeStreamCooldown
+                  : AntiBotService.botDetectedCooldown,
+            );
+          } else {
+            LogService.warning(
+              'InnerTube Fast Path: ${profile.key} rejected (HTTP ${res.statusCode}) for $videoId; '
+              'rotated to ${InnerTubeVersionManager.currentProfile.key}',
+              tag: 'StreamResolver',
+            );
+          }
+          return null;
+        }
+
+        if (res.statusCode == 200 && data != null) {
+          final playability = data['playabilityStatus']?['status'] as String?;
+          if (playability == 'OK') {
+            final streamingData = data['streamingData'] as Map<String, dynamic>?;
+            final formats = streamingData?['adaptiveFormats'] as List<dynamic>?;
+            if (formats != null && formats.isNotEmpty) {
+              final audioFormats = formats
+                  .where((f) =>
+                      (f['mimeType'] as String? ?? '').startsWith('audio/') &&
+                      f['url'] != null &&
+                      !(f['url'] as String).contains('gcr='))
+                  .toList();
+
+              if (audioFormats.isNotEmpty) {
+                final ordered = preferM4a
+                    ? orderStreamsPreferM4a<dynamic>(
+                        audioFormats,
+                        (f) => _parseBitrate(f['bitrate']),
+                        (f) => f['mimeType'] as String?,
+                        itagOf: (f) => _parseItag(f['itag']),
+                      )
+                    : orderStreamsByQuality<dynamic>(
+                        audioFormats,
+                        (f) => _parseBitrate(f['bitrate']),
+                        quality,
+                        itagOf: (f) => _parseItag(f['itag']),
+                      );
+                final picked = ordered.first;
+                final directUrl = picked['url'] as String;
+                final pickedItag = _parseItag(picked['itag']);
+                final fmt = normalizeDownloadFormat(
+                  picked['mimeType'] as String?,
+                  itag: pickedItag,
+                );
+                debugPrint(
+                  'InnerTube Fast Path: SUCCESS for $videoId ($quality) in sub-second using ${profile.key}!',
+                );
+                return DownloadStreamSelection(
+                  url: directUrl,
+                  mimeType: fmt.mimeType,
+                  extension: fmt.extension,
+                  bitrateBps: _parseBitrate(picked['bitrate']),
+                  itag: pickedItag > 0 ? pickedItag : null,
+                );
+              }
+            }
+          } else {
+            debugPrint('InnerTube Fast Path: Player playability ($playability) for $videoId. Routing stream via fallback...');
+            LogService.warning('InnerTube Fast Path: Bot-check / playability ($playability) for $videoId', tag: 'StreamResolver');
+            AntiBotService.tripStreamBotDetected(
+              playability ?? 'STATUS_NOT_OK',
+              cooldown: isSpeculative
+                  ? AntiBotService.speculativeStreamCooldown
+                  : AntiBotService.botDetectedCooldown,
+            );
+          }
+        } else if (res.statusCode == 429) {
+          debugPrint('InnerTube Fast Path: HTTP 429 rate limit. Bypassing stream fast-path...');
+          LogService.warning('InnerTube Fast Path: HTTP 429 rate limit for $videoId', tag: 'StreamResolver');
           AntiBotService.tripStreamBotDetected(
-            playability ?? 'STATUS_NOT_OK',
+            'Player HTTP 429',
             cooldown: isSpeculative
                 ? AntiBotService.speculativeStreamCooldown
                 : AntiBotService.botDetectedCooldown,
           );
+        } else {
+          LogService.warning('InnerTube Fast Path: HTTP ${res.statusCode} for $videoId', tag: 'StreamResolver');
         }
-      } else if (res.statusCode == 429) {
-        debugPrint('InnerTube Fast Path: HTTP 429 rate limit. Bypassing stream fast-path...');
-        LogService.warning('InnerTube Fast Path: HTTP 429 rate limit for $videoId', tag: 'StreamResolver');
-        AntiBotService.tripStreamBotDetected(
-          'Player HTTP 429',
-          cooldown: isSpeculative
-              ? AntiBotService.speculativeStreamCooldown
-              : AntiBotService.botDetectedCooldown,
-        );
-      } else {
-        LogService.warning('InnerTube Fast Path: HTTP ${res.statusCode} for $videoId', tag: 'StreamResolver');
+        return null;
       }
     } catch (e) {
       debugPrint('InnerTube Fast Path: Skipped ($e). Falling back to safe path...');
